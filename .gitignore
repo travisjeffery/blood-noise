@@ -1,0 +1,16 @@
+.blood/
+.blood-db/
+/target/
+/noise_examples
+*.profraw
+*.profdata
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.db
+*.db-*
+.DS_Store
+.env
+.env.*

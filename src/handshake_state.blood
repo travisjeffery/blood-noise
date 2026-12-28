@@ -1,0 +1,1246 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Noise Protocol Framework (Revision 34 §5.3, §6, §9, §10) `Builder` and `HandshakeState`.
+namespace noise;
+
+/// Party role in a Noise handshake.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Initiator: sends handshake message 0 (`->`) and owns `c1` for outgoing transport traffic.
+    Initiator,
+    /// Responder: receives handshake message 0 (`->`) and owns `c2` for outgoing transport traffic.
+    Responder,
+}
+
+/// Fluent builder for constructing a validated [[HandshakeState]] without host capabilities.
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`.
+pub struct Builder {
+    priv params: ProtocolParams
+    priv prologue: Vec<u8>
+    priv s: KeyPair
+    priv has_s: bool
+    priv e: KeyPair
+    priv has_e: bool
+    priv rs: Option<PublicKey>
+    priv re: Option<PublicKey>
+    priv psks: Vec<Psk>
+    priv had_wiped_input: bool
+    priv wiped: bool
+}
+
+impl std.Show for Builder {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for Builder {}
+
+impl std.crypto.Wipe for Builder {
+    fn wipe_in_place(mut x: Self) {
+        x.s.wipe()
+        x.has_s = false
+        x.e.wipe()
+        x.has_e = false
+        x.rs = .None
+        x.re = .None
+        wipe_psks(mut x.psks)
+        x.psks.clear()
+        x.prologue.clear()
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        Builder {
+            params: blank_protocol_params(),
+            prologue: [],
+            s: std.crypto.Wipe.wipe_blank(),
+            has_s: false,
+            e: std.crypto.Wipe.wipe_blank(),
+            has_e: false,
+            rs: .None,
+            re: .None,
+            psks: [],
+            had_wiped_input: false,
+            wiped: true,
+        }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        dst.params = std.mem.replace(mut src.params, blank_protocol_params())
+        dst.prologue = std.mem.replace(mut src.prologue, [])
+        dst.had_wiped_input = src.had_wiped_input
+        if !src.wiped {
+            if src.has_s {
+                std.crypto.Wipe.wipe_transfer(mut src.s, mut dst.s)
+            }
+            dst.has_s = src.has_s
+            if src.has_e {
+                std.crypto.Wipe.wipe_transfer(mut src.e, mut dst.e)
+            }
+            dst.has_e = src.has_e
+            dst.rs = src.rs
+            dst.re = src.re
+            transfer_psks(mut src.psks, mut dst.psks)
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Creates a new [[Builder]] for validated [[ProtocolParams]].
+pub fn Builder.new(move params: ProtocolParams) -> Builder {
+    Builder {
+        params: move params,
+        prologue: [],
+        s: std.crypto.Wipe.wipe_blank(),
+        has_s: false,
+        e: std.crypto.Wipe.wipe_blank(),
+        has_e: false,
+        rs: .None,
+        re: .None,
+        psks: [],
+        had_wiped_input: false,
+        wiped: false,
+    }
+}
+
+/// Parses `protocol_name` (`Noise_<pattern>_<dh>_<cipher>_<hash>`) and returns a [[Builder]].
+pub fn Builder.from_name(protocol_name: str) -> Builder fails { Error } {
+    let params: ProtocolParams = ProtocolParams.parse(protocol_name)?
+    Builder.new(move params)
+}
+
+/// Copies a byte slice into a newly allocated `Vec<u8>`.
+priv fn copy_slice_to_vec(data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sets the Noise prologue byte sequence (§6), replacing any previously configured prologue.
+pub fn Builder.with_prologue(move b: Builder, prologue: [u8]) -> Builder {
+    b.prologue = copy_slice_to_vec(prologue)
+    b
+}
+
+/// Configures the local static key pair (`s`), borrowing `keypair` so long-lived static keys can
+/// be reused across multiple handshakes.
+pub fn Builder.with_local_static(move b: Builder, keypair: KeyPair) -> Builder {
+    b.s.wipe()
+    if keypair.is_wiped() {
+        b.has_s = false
+        b.had_wiped_input = true
+        return b
+    }
+    b.s = clone_keypair_raw(keypair)
+    b.has_s = true
+    b
+}
+
+/// Configures the single-use local ephemeral key pair (`e`), taking ownership to prevent reuse.
+pub fn Builder.with_local_ephemeral(move b: Builder, move keypair: KeyPair) -> Builder {
+    b.e.wipe()
+    if keypair.is_wiped() {
+        b.has_e = false
+        b.had_wiped_input = true
+        return b
+    }
+    std.crypto.Wipe.wipe_transfer(mut keypair, mut b.e)
+    b.has_e = true
+    b
+}
+
+/// Configures the remote party's pre-known static public key (`rs`) for patterns with a remote `s`
+/// pre-message.
+pub fn Builder.with_remote_static(move b: Builder, public_key: PublicKey) -> Builder {
+    b.rs = .Some(public_key)
+    b
+}
+
+/// Configures the remote party's pre-known ephemeral public key (`re`) for fallback patterns.
+pub fn Builder.with_remote_ephemeral(move b: Builder, public_key: PublicKey) -> Builder {
+    b.re = .Some(public_key)
+    b
+}
+
+/// Appends a 32-byte pre-shared symmetric key (`psk`, §9) in handshake token order, borrowing `psk`
+/// so shared keys can be reused across handshakes.
+pub fn Builder.with_psk(move b: Builder, psk: Psk) -> Builder {
+    if psk.is_wiped() {
+        b.had_wiped_input = true
+        return b
+    }
+    b.psks.push(clone_psk_raw(psk))
+    b
+}
+
+/// Volatile-zeroes any key material held by `b` and marks `b` wiped.
+pub fn Builder.wipe(mut b: Builder) {
+    std.crypto.Wipe.wipe_in_place(mut b)
+}
+
+/// Reports whether `b` has been wiped via [[Builder.wipe]].
+@inline
+pub fn Builder.is_wiped(b: Builder) -> bool {
+    b.wiped
+}
+
+/// Builds a [[HandshakeState]] for `role` (`Initiator` or `Responder`), running Noise `Initialize()`
+/// and wiping `b` before returning or failing.
+pub fn Builder.build(move b: Builder, role: Role) -> HandshakeState fails { Error } {
+    defer b.wipe()
+    if b.wiped || b.had_wiped_input { fail .WipedState }
+    let params: ProtocolParams = std.mem.replace(mut b.params, blank_protocol_params())
+    let prologue: Vec<u8> = std.mem.replace(mut b.prologue, [])
+    let s: KeyPair = std.crypto.Wipe.wipe_blank()
+    let has_s: bool = b.has_s
+    if has_s {
+        std.crypto.Wipe.wipe_transfer(mut b.s, mut s)
+    }
+    let e: KeyPair = std.crypto.Wipe.wipe_blank()
+    let has_e: bool = b.has_e
+    if has_e {
+        std.crypto.Wipe.wipe_transfer(mut b.e, mut e)
+    }
+    let psks: Vec<Psk> = []
+    transfer_psks(mut b.psks, mut psks)
+    let rs: Option<PublicKey> = b.rs
+    let re: Option<PublicKey> = b.re
+    initialize_handshake_state(
+        move params,
+        role,
+        move prologue,
+        mut s,
+        has_s,
+        mut e,
+        has_e,
+        rs,
+        re,
+        mut psks,
+    )?
+}
+
+/// Builds an initiator [[HandshakeState]], running Noise `Initialize()`.
+pub fn Builder.build_initiator(move b: Builder) -> HandshakeState fails { Error } {
+    b.build(.Initiator)?
+}
+
+/// Builds a responder [[HandshakeState]], running Noise `Initialize()`.
+pub fn Builder.build_responder(move b: Builder) -> HandshakeState fails { Error } {
+    b.build(.Responder)?
+}
+
+/// Noise `HandshakeState` managing handshake message execution, key agreement, PSK mixing,
+/// fallback transitions, and transition into [[TransportState]] (Revision 34 §5.3).
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`.
+pub struct HandshakeState {
+    priv params: ProtocolParams
+    priv prologue: Vec<u8>
+    priv symmetric: SymmetricState
+    priv s: KeyPair
+    priv has_s: bool
+    priv e: KeyPair
+    priv has_e: bool
+    priv ephemeral_sent: bool
+    priv rs: Option<PublicKey>
+    priv re: Option<PublicKey>
+    priv psks: Vec<Psk>
+    priv psk_index: u64
+    priv is_initiator: bool
+    priv msg_index: u64
+    priv finished: bool
+    priv failed: bool
+    priv wiped: bool
+}
+
+impl std.Show for HandshakeState {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for HandshakeState {}
+
+impl std.crypto.Wipe for HandshakeState {
+    fn wipe_in_place(mut x: Self) {
+        x.symmetric.wipe()
+        x.s.wipe()
+        x.has_s = false
+        x.e.wipe()
+        x.has_e = false
+        x.ephemeral_sent = false
+        x.rs = .None
+        x.re = .None
+        wipe_psks(mut x.psks)
+        x.psks.clear()
+        x.prologue.clear()
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        HandshakeState {
+            params: blank_protocol_params(),
+            prologue: [],
+            symmetric: std.crypto.Wipe.wipe_blank(),
+            s: std.crypto.Wipe.wipe_blank(),
+            has_s: false,
+            e: std.crypto.Wipe.wipe_blank(),
+            has_e: false,
+            ephemeral_sent: false,
+            rs: .None,
+            re: .None,
+            psks: [],
+            psk_index: 0u64,
+            is_initiator: false,
+            msg_index: 0u64,
+            finished: false,
+            failed: false,
+            wiped: true,
+        }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        dst.params = std.mem.replace(mut src.params, blank_protocol_params())
+        dst.prologue = std.mem.replace(mut src.prologue, [])
+        dst.is_initiator = src.is_initiator
+        dst.msg_index = src.msg_index
+        dst.psk_index = src.psk_index
+        dst.finished = src.finished
+        dst.failed = src.failed
+        if !src.wiped {
+            std.crypto.Wipe.wipe_transfer(mut src.symmetric, mut dst.symmetric)
+            if src.has_s {
+                std.crypto.Wipe.wipe_transfer(mut src.s, mut dst.s)
+            }
+            dst.has_s = src.has_s
+            if src.has_e {
+                std.crypto.Wipe.wipe_transfer(mut src.e, mut dst.e)
+            }
+            dst.has_e = src.has_e
+            dst.ephemeral_sent = src.ephemeral_sent
+            dst.rs = src.rs
+            dst.re = src.re
+            transfer_psks(mut src.psks, mut dst.psks)
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Reports whether `tokens` contains `Token.S`.
+priv fn tokens_contain_s(tokens: [Token]) -> bool {
+    for i in 0u64..tokens.len() {
+        if tokens[i] is .S { return true }
+    }
+    false
+}
+
+/// Reports whether `tokens` contains `Token.E`.
+priv fn hs_tokens_contain_e(tokens: [Token]) -> bool {
+    for i in 0u64..tokens.len() {
+        if tokens[i] is .E { return true }
+    }
+    false
+}
+
+/// Reports whether `role` requires a local static key pair `s` for `pattern`.
+priv fn pattern_needs_local_static(pattern: HandshakePattern, is_init: bool) -> bool {
+    let my_pre: [Token] = if is_init {
+        pattern.initiator_pre_messages()
+    } else {
+        pattern.responder_pre_messages()
+    }
+    if tokens_contain_s(my_pre) { return true }
+    let msg_count: u64 = pattern.message_count()
+    for msg_idx in 0u64..msg_count {
+        let is_my_msg: bool = ((msg_idx % 2u64) == 0u64) == is_init
+        if pattern.message_tokens(msg_idx) is .Some(toks) {
+            for i in 0u64..toks.len() {
+                match toks[i] {
+                    .S => {
+                        if is_my_msg { return true }
+                    }
+                    .Ss => return true
+                    .Es => {
+                        if !is_init { return true }
+                    }
+                    .Se => {
+                        if is_init { return true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Shared Noise `Initialize()` helper used by [[Builder.build]] and [[HandshakeState.into_fallback_with_prologue]].
+priv fn initialize_handshake_state(
+    move params: ProtocolParams,
+    role: Role,
+    move prologue: Vec<u8>,
+    mut s: KeyPair,
+    has_s: bool,
+    mut e: KeyPair,
+    has_e: bool,
+    rs: Option<PublicKey>,
+    re: Option<PublicKey>,
+    mut psks: Vec<Psk>,
+) -> HandshakeState fails { Error } {
+    errdefer {
+        s.wipe()
+        e.wipe()
+        wipe_psks(mut psks)
+        psks.clear()
+    }
+
+    if has_s && s.is_wiped() { fail .WipedState }
+    if has_e && e.is_wiped() { fail .WipedState }
+    for i in 0u64..psks.len() {
+        if psks[i].is_wiped() { fail .WipedState }
+    }
+
+    let is_init: bool = role is .Initiator
+    let psk_count: u64 = params.pattern().psk_count()
+    let is_psk: bool = params.pattern().is_psk()
+    if psks.len() > psk_count { fail .InvalidPskCount }
+
+    if pattern_needs_local_static(params.pattern(), is_init) && !has_s {
+        fail .MissingLocalStatic
+    }
+
+    let my_pre_has_e: bool = if is_init {
+        hs_tokens_contain_e(params.pattern().initiator_pre_messages())
+    } else {
+        hs_tokens_contain_e(params.pattern().responder_pre_messages())
+    }
+    if my_pre_has_e && !has_e {
+        fail .MissingLocalEphemeral
+    }
+    let ephemeral_sent: bool = my_pre_has_e
+
+    let peer_pre_has_s: bool = if is_init {
+        tokens_contain_s(params.pattern().responder_pre_messages())
+    } else {
+        tokens_contain_s(params.pattern().initiator_pre_messages())
+    }
+    if peer_pre_has_s && (rs is .None) { fail .MissingRemoteStatic }
+    if !peer_pre_has_s && (rs is .Some(_)) { fail .UnexpectedRemoteKey }
+
+    let peer_pre_has_e: bool = if is_init {
+        hs_tokens_contain_e(params.pattern().responder_pre_messages())
+    } else {
+        hs_tokens_contain_e(params.pattern().initiator_pre_messages())
+    }
+    if peer_pre_has_e && (re is .None) { fail .MissingRemoteEphemeral }
+    if !peer_pre_has_e && (re is .Some(_)) { fail .UnexpectedRemoteKey }
+
+    let symmetric: SymmetricState = SymmetricState.from_params(params)
+    errdefer symmetric.wipe()
+    symmetric.mix_hash(prologue.view_of())
+
+    // Process initiator pre-messages first, then responder pre-messages (§5.3, §7.1, §9.2).
+    let init_pre_len: u64 = params.pattern().initiator_pre_messages().len()
+    for i in 0u64..init_pre_len {
+        let tok: Token = params.pattern().initiator_pre_messages()[i]
+        match tok {
+            .S => {
+                let pk: PublicKey = if is_init {
+                    s.public_key()?
+                } else {
+                    match rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                }
+                symmetric.mix_hash(pk.to_bytes())
+            }
+            .E => {
+                let pk: PublicKey = if is_init {
+                    e.public_key()?
+                } else {
+                    match re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                }
+                let raw: [u8; 32] = pk.to_bytes()
+                symmetric.mix_hash(raw)
+                if is_psk {
+                    symmetric.mix_key(raw)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let resp_pre_len: u64 = params.pattern().responder_pre_messages().len()
+    for i in 0u64..resp_pre_len {
+        let tok: Token = params.pattern().responder_pre_messages()[i]
+        match tok {
+            .S => {
+                let pk: PublicKey = if is_init {
+                    match rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                } else {
+                    s.public_key()?
+                }
+                symmetric.mix_hash(pk.to_bytes())
+            }
+            .E => {
+                let pk: PublicKey = if is_init {
+                    match re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                } else {
+                    e.public_key()?
+                }
+                let raw: [u8; 32] = pk.to_bytes()
+                symmetric.mix_hash(raw)
+                if is_psk {
+                    symmetric.mix_key(raw)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let out_s: KeyPair = std.crypto.Wipe.wipe_blank()
+    if has_s {
+        std.crypto.Wipe.wipe_transfer(mut s, mut out_s)
+    }
+    let out_e: KeyPair = std.crypto.Wipe.wipe_blank()
+    if has_e {
+        std.crypto.Wipe.wipe_transfer(mut e, mut out_e)
+    }
+    let out_psks: Vec<Psk> = []
+    transfer_psks(mut psks, mut out_psks)
+
+    HandshakeState {
+        params: move params,
+        prologue: move prologue,
+        symmetric: move symmetric,
+        s: move out_s,
+        has_s,
+        e: move out_e,
+        has_e,
+        ephemeral_sent,
+        rs,
+        re,
+        psks: move out_psks,
+        psk_index: 0u64,
+        is_initiator: is_init,
+        msg_index: 0u64,
+        finished: false,
+        failed: false,
+        wiped: false,
+    }
+}
+
+/// Borrows the validated [[ProtocolParams]] of `hs`.
+@inline
+pub fn HandshakeState.params(hs: HandshakeState) -> view ProtocolParams from { hs } {
+    hs.params
+}
+
+/// Returns the [[Role]] (`Initiator` or `Responder`) of `hs`.
+@inline
+pub fn HandshakeState.role(hs: HandshakeState) -> Role {
+    if hs.is_initiator { .Initiator } else { .Responder }
+}
+
+/// Reports whether `hs` is the handshake initiator.
+@inline
+pub fn HandshakeState.is_initiator(hs: HandshakeState) -> bool {
+    hs.is_initiator
+}
+
+/// Reports whether it is currently this party's turn to call `write_message`.
+@inline
+pub fn HandshakeState.is_my_turn(hs: HandshakeState) -> bool {
+    !hs.wiped && !hs.failed && !hs.finished && (((hs.msg_index % 2u64) == 0u64) == hs.is_initiator)
+}
+
+/// Reports whether all handshake messages have been processed and [[HandshakeState.into_transport]]
+/// can be called.
+@inline
+pub fn HandshakeState.is_handshake_finished(hs: HandshakeState) -> bool {
+    !hs.wiped && !hs.failed && hs.finished
+}
+
+/// Reports whether a prior cryptographic error terminated `hs`.
+@inline
+pub fn HandshakeState.is_failed(hs: HandshakeState) -> bool {
+    hs.failed
+}
+
+/// Reports whether `hs` has been wiped via [[HandshakeState.wipe]].
+@inline
+pub fn HandshakeState.is_wiped(hs: HandshakeState) -> bool {
+    hs.wiped
+}
+
+/// Returns the number of handshake messages already completed by `hs`.
+@inline
+pub fn HandshakeState.message_index(hs: HandshakeState) -> u64 {
+    hs.msg_index
+}
+
+/// Returns the remote party's static public key (`rs`), if pre-configured or already received.
+@inline
+pub fn HandshakeState.remote_static(hs: HandshakeState) -> Option<PublicKey> {
+    hs.rs
+}
+
+/// Returns the remote party's ephemeral public key (`re`), if pre-configured or already received.
+@inline
+pub fn HandshakeState.remote_ephemeral(hs: HandshakeState) -> Option<PublicKey> {
+    hs.re
+}
+
+/// Returns a copy of the current `HASHLEN`-byte handshake hash `h`.
+///
+/// Fails [[Error.WipedState]] if wiped or [[Error.HandshakeFailed]] if the handshake failed.
+pub fn HandshakeState.handshake_hash(hs: HandshakeState) -> Vec<u8> fails { Error } {
+    if hs.wiped { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    hs.symmetric.get_handshake_hash()
+}
+
+/// Volatile-zeroes all secret key material and symmetric state held by `hs`.
+pub fn HandshakeState.wipe(mut hs: HandshakeState) {
+    std.crypto.Wipe.wipe_in_place(mut hs)
+}
+
+/// Supplies or replaces the single-use local ephemeral key pair (`e`) prior to sending `"e"`.
+///
+/// Fails [[Error.WipedState]] if `hs` or `keypair` is wiped, [[Error.HandshakeFailed]] if failed,
+/// [[Error.HandshakeAlreadyFinished]] if finished, or [[Error.EphemeralAlreadySent]] if `"e"`
+/// was already sent in a pre-message or earlier handshake message.
+pub fn HandshakeState.set_local_ephemeral(
+    mut hs: HandshakeState,
+    move keypair: KeyPair,
+) fails { Error } {
+    errdefer keypair.wipe()
+    if hs.wiped || keypair.is_wiped() { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    if hs.finished { fail .HandshakeAlreadyFinished }
+    if hs.ephemeral_sent { fail .EphemeralAlreadySent }
+    hs.e.wipe()
+    std.crypto.Wipe.wipe_transfer(mut keypair, mut hs.e)
+    hs.has_e = true
+}
+
+/// Appends the next 32-byte pre-shared symmetric key (`psk`) for patterns where the PSK is
+/// resolved mid-handshake (e.g. after authenticating `rs` in `XXpsk3` or `IKpsk2`).
+///
+/// Fails [[Error.WipedState]] if `hs` or `psk` is wiped, [[Error.HandshakeFailed]] if failed,
+/// [[Error.HandshakeAlreadyFinished]] if finished, or [[Error.InvalidPskCount]] if all PSK slots
+/// in the pattern are already populated.
+pub fn HandshakeState.push_psk(mut hs: HandshakeState, psk: Psk) fails { Error } {
+    if hs.wiped || psk.is_wiped() { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    if hs.finished { fail .HandshakeAlreadyFinished }
+    if hs.psks.len() >= hs.params.pattern().psk_count() { fail .InvalidPskCount }
+    hs.psks.push(clone_psk_raw(psk))
+}
+
+/// Marks `hs` permanently failed and wipes its symmetric state (preserving `s`, `e`, and `re` so
+/// eligible Noise Pipes fallback transitions can still inspect them until `wipe()`).
+priv fn fail_handshake(mut hs: HandshakeState) {
+    hs.symmetric.wipe()
+    hs.failed = true
+}
+
+/// Performs a single DH step and mixes the 32-byte shared secret into `hs.symmetric`, volatile-zeroing
+/// the stack secret and marking `hs` permanently failed on [[Error.LowOrderPoint]].
+priv fn hs_mix_dh(mut hs: HandshakeState, local: KeyPair, remote: PublicKey) fails { Error } {
+    let shared: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    local.dh_into(remote, mut shared) catch {
+        e => {
+            fail_handshake(mut hs)
+            fail e
+        }
+    }
+    hs.symmetric.mix_key(shared)
+}
+
+/// Computes the exact wire byte overhead (excluding payload bytes) for the current outgoing message
+/// and validates that all required keys, PSKs, and length limits are satisfied before mutating state.
+priv fn precheck_write_message(hs: HandshakeState, payload_len: u64) -> u64 fails { Error } {
+    let is_psk: bool = hs.params.pattern().is_psk()
+    let sim_has_key: bool = hs.symmetric.has_key()
+    let overhead: u64 = 0u64
+    let needed_psks: u64 = 0u64
+    let toks: [Token] = match hs.params.pattern().message_tokens(hs.msg_index) {
+        .Some(t) => t
+        .None => fail .HandshakeAlreadyFinished
+    }
+
+    for i in 0u64..toks.len() {
+        match toks[i] {
+            .E => {
+                if !hs.has_e { fail .MissingLocalEphemeral }
+                if hs.ephemeral_sent { fail .EphemeralAlreadySent }
+                if hs.e.is_wiped() { fail .WipedState }
+                overhead += DH_LEN
+                if is_psk { sim_has_key = true }
+            }
+            .S => {
+                if !hs.has_s { fail .MissingLocalStatic }
+                if hs.s.is_wiped() { fail .WipedState }
+                overhead += DH_LEN
+                if sim_has_key { overhead += TAG_LEN }
+            }
+            .Ee => {
+                if !hs.has_e { fail .MissingLocalEphemeral }
+                if hs.re is .None { fail .MissingRemoteEphemeral }
+                sim_has_key = true
+            }
+            .Es => {
+                if hs.is_initiator {
+                    if !hs.has_e { fail .MissingLocalEphemeral }
+                    if hs.rs is .None { fail .MissingRemoteStatic }
+                } else {
+                    if !hs.has_s { fail .MissingLocalStatic }
+                    if hs.re is .None { fail .MissingRemoteEphemeral }
+                }
+                sim_has_key = true
+            }
+            .Se => {
+                if hs.is_initiator {
+                    if !hs.has_s { fail .MissingLocalStatic }
+                    if hs.re is .None { fail .MissingRemoteEphemeral }
+                } else {
+                    if !hs.has_e { fail .MissingLocalEphemeral }
+                    if hs.rs is .None { fail .MissingRemoteStatic }
+                }
+                sim_has_key = true
+            }
+            .Ss => {
+                if !hs.has_s { fail .MissingLocalStatic }
+                if hs.rs is .None { fail .MissingRemoteStatic }
+                sim_has_key = true
+            }
+            .Psk => {
+                let idx: u64 = hs.psk_index + needed_psks
+                if idx >= hs.psks.len() { fail .MissingPsk }
+                if hs.psks[idx].is_wiped() { fail .WipedState }
+                needed_psks += 1u64
+                sim_has_key = true
+            }
+        }
+    }
+
+    if sim_has_key {
+        overhead += TAG_LEN
+    }
+    if overhead > MAX_MESSAGE_LEN || payload_len > MAX_MESSAGE_LEN - overhead {
+        fail .MessageTooLong
+    }
+    overhead + payload_len
+}
+
+/// Noise `WriteMessage(payload, message_buffer)` (Revision 34 §5.3, §9.2), appending the encoded
+/// handshake message into `out`.
+///
+/// Validates turn, required keys/PSKs, and the 65535-byte Noise message cap before mutating state.
+/// On cryptographic failure (e.g. [[Error.LowOrderPoint]]), wipes any bytes appended to `out`,
+/// wipes the symmetric state, and marks `hs` permanently failed.
+pub fn HandshakeState.write_message_into(
+    mut hs: HandshakeState,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if hs.wiped { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    if hs.finished { fail .HandshakeAlreadyFinished }
+    if !hs.is_my_turn() { fail .WrongTurn }
+
+    let _wire_len: u64 = precheck_write_message(hs, payload.len())?
+
+    let start_len: u64 = out.len()
+    errdefer {
+        if out.len() > start_len {
+            let written: [u8] = out.slice_mut(start_len, out.len())
+            std.mem.volatile_zero(mut written)
+            out.truncate(start_len)
+        }
+    }
+
+    let is_psk: bool = hs.params.pattern().is_psk()
+    let tok_len: u64 = match hs.params.pattern().message_tokens(hs.msg_index) {
+        .Some(t) => t.len()
+        .None => fail .HandshakeAlreadyFinished
+    }
+
+    for t_idx in 0u64..tok_len {
+        let tok: Token = match hs.params.pattern().message_tokens(hs.msg_index) {
+            .Some(t) => t[t_idx]
+            .None => fail .HandshakeAlreadyFinished
+        }
+        match tok {
+            .E => {
+                let epub: [u8; 32] = hs.e.public_key()?.to_bytes()
+                out.push_bytes(epub)
+                hs.symmetric.mix_hash(epub)
+                if is_psk {
+                    hs.symmetric.mix_key(epub)
+                }
+                hs.ephemeral_sent = true
+            }
+            .S => {
+                let spub: [u8; 32] = hs.s.public_key()?.to_bytes()
+                hs.symmetric.encrypt_and_hash_into(spub, mut out) catch {
+                    e => {
+                        fail_handshake(mut hs)
+                        fail e
+                    }
+                }
+            }
+            .Ee => {
+                let re: PublicKey = match hs.re {
+                    .Some(k) => k
+                    .None => fail .MissingRemoteEphemeral
+                }
+                let local_e: KeyPair = clone_keypair_raw(hs.e)
+                defer local_e.wipe()
+                hs_mix_dh(mut hs, local_e, re)?
+            }
+            .Es => {
+                if hs.is_initiator {
+                    let rs: PublicKey = match hs.rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                    let local_e: KeyPair = clone_keypair_raw(hs.e)
+                    defer local_e.wipe()
+                    hs_mix_dh(mut hs, local_e, rs)?
+                } else {
+                    let re: PublicKey = match hs.re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                    let local_s: KeyPair = clone_keypair_raw(hs.s)
+                    defer local_s.wipe()
+                    hs_mix_dh(mut hs, local_s, re)?
+                }
+            }
+            .Se => {
+                if hs.is_initiator {
+                    let re: PublicKey = match hs.re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                    let local_s: KeyPair = clone_keypair_raw(hs.s)
+                    defer local_s.wipe()
+                    hs_mix_dh(mut hs, local_s, re)?
+                } else {
+                    let rs: PublicKey = match hs.rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                    let local_e: KeyPair = clone_keypair_raw(hs.e)
+                    defer local_e.wipe()
+                    hs_mix_dh(mut hs, local_e, rs)?
+                }
+            }
+            .Ss => {
+                let rs: PublicKey = match hs.rs {
+                    .Some(k) => k
+                    .None => fail .MissingRemoteStatic
+                }
+                let local_s: KeyPair = clone_keypair_raw(hs.s)
+                defer local_s.wipe()
+                hs_mix_dh(mut hs, local_s, rs)?
+            }
+            .Psk => {
+                let psk_copy: Psk = clone_psk_raw(hs.psks[hs.psk_index])
+                defer psk_copy.wipe()
+                let psk_view: [u8] = psk_bytes_view(psk_copy)?
+                hs.symmetric.mix_key_and_hash(psk_view)
+                hs.psks[hs.psk_index].wipe()
+                hs.psk_index += 1u64
+            }
+        }
+    }
+
+    hs.symmetric.encrypt_and_hash_into(payload, mut out) catch {
+        e => {
+            fail_handshake(mut hs)
+            fail e
+        }
+    }
+
+    hs.msg_index += 1u64
+    if hs.msg_index == hs.params.pattern().message_count() {
+        hs.finished = true
+    }
+}
+
+/// Noise `WriteMessage(payload)`, returning the encoded handshake message as a `Vec<u8>`.
+pub fn HandshakeState.write_message(
+    mut hs: HandshakeState,
+    payload: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap: u64 = if payload.len() <= MAX_MESSAGE_LEN { payload.len() + 128u64 } else { 0u64 }
+    let capped: u64 = if cap > MAX_MESSAGE_LEN { MAX_MESSAGE_LEN } else { cap }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(capped)
+    hs.write_message_into(payload, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pre-validates minimum wire length, PSK availability, and required local keys for `read_message`
+/// before mutating `hs.symmetric`.
+priv fn precheck_read_message(hs: HandshakeState, msg_len: u64) -> u64 fails { Error } {
+    if msg_len > MAX_MESSAGE_LEN { fail .MessageTooLong }
+    let is_psk: bool = hs.params.pattern().is_psk()
+    let sim_has_key: bool = hs.symmetric.has_key()
+    let min_len: u64 = 0u64
+    let needed_psks: u64 = 0u64
+    let toks: [Token] = match hs.params.pattern().message_tokens(hs.msg_index) {
+        .Some(t) => t
+        .None => fail .HandshakeAlreadyFinished
+    }
+
+    for i in 0u64..toks.len() {
+        match toks[i] {
+            .E => {
+                if hs.re is .Some(_) { fail .UnexpectedRemoteKey }
+                min_len += DH_LEN
+                if is_psk { sim_has_key = true }
+            }
+            .S => {
+                if hs.rs is .Some(_) { fail .UnexpectedRemoteKey }
+                min_len += DH_LEN
+                if sim_has_key { min_len += TAG_LEN }
+            }
+            .Ee => {
+                if !hs.has_e { fail .MissingLocalEphemeral }
+                sim_has_key = true
+            }
+            .Es => {
+                if hs.is_initiator {
+                    if !hs.has_e { fail .MissingLocalEphemeral }
+                } else {
+                    if !hs.has_s { fail .MissingLocalStatic }
+                }
+                sim_has_key = true
+            }
+            .Se => {
+                if hs.is_initiator {
+                    if !hs.has_s { fail .MissingLocalStatic }
+                } else {
+                    if !hs.has_e { fail .MissingLocalEphemeral }
+                }
+                sim_has_key = true
+            }
+            .Ss => {
+                if !hs.has_s { fail .MissingLocalStatic }
+                sim_has_key = true
+            }
+            .Psk => {
+                let idx: u64 = hs.psk_index + needed_psks
+                if idx >= hs.psks.len() { fail .MissingPsk }
+                if hs.psks[idx].is_wiped() { fail .WipedState }
+                needed_psks += 1u64
+                sim_has_key = true
+            }
+        }
+    }
+
+    if sim_has_key {
+        min_len += TAG_LEN
+    }
+    if msg_len < min_len { fail .MessageTooShort }
+    msg_len - min_len
+}
+
+/// Noise `ReadMessage(message, payload_buffer)` (Revision 34 §5.3, §9.2), authenticating and
+/// decrypting `message` and appending its plaintext payload to `out`.
+///
+/// Validates turn, length limits (`MessageTooShort` / `MessageTooLong`), and required keys/PSKs
+/// before mutating state. On cryptographic failure (`DecryptionFailed` or `LowOrderPoint`),
+/// wipes any bytes appended to `out`, wipes the symmetric state, and marks `hs` permanently failed
+/// (while retaining any parsed `re` from message 0 for Noise Pipes fallback transitions).
+pub fn HandshakeState.read_message_into(
+    mut hs: HandshakeState,
+    message: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if hs.wiped { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    if hs.finished { fail .HandshakeAlreadyFinished }
+    if hs.is_my_turn() { fail .WrongTurn }
+
+    let _expected_payload: u64 = precheck_read_message(hs, message.len())?
+
+    let start_len: u64 = out.len()
+    errdefer {
+        if out.len() > start_len {
+            let written: [u8] = out.slice_mut(start_len, out.len())
+            std.mem.volatile_zero(mut written)
+            out.truncate(start_len)
+        }
+    }
+
+    let is_psk: bool = hs.params.pattern().is_psk()
+    let tok_len: u64 = match hs.params.pattern().message_tokens(hs.msg_index) {
+        .Some(t) => t.len()
+        .None => fail .HandshakeAlreadyFinished
+    }
+
+    let pos: u64 = 0u64
+    for t_idx in 0u64..tok_len {
+        let tok: Token = match hs.params.pattern().message_tokens(hs.msg_index) {
+            .Some(t) => t[t_idx]
+            .None => fail .HandshakeAlreadyFinished
+        }
+        match tok {
+            .E => {
+                let pk: PublicKey = PublicKey.from_slice(message[pos..(pos + DH_LEN)])?
+                pos += DH_LEN
+                hs.re = .Some(pk)
+                let raw: [u8; 32] = pk.to_bytes()
+                hs.symmetric.mix_hash(raw)
+                if is_psk {
+                    hs.symmetric.mix_key(raw)
+                }
+            }
+            .S => {
+                let slen: u64 = if hs.symmetric.has_key() { DH_LEN + TAG_LEN } else { DH_LEN }
+                let enc_s: [u8] = message[pos..(pos + slen)]
+                pos += slen
+                let dec_s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DH_LEN)
+                defer dec_s.zeroize()
+                hs.symmetric.decrypt_and_hash_into(enc_s, mut dec_s) catch {
+                    e => {
+                        fail_handshake(mut hs)
+                        fail e
+                    }
+                }
+                let pk: PublicKey = PublicKey.from_slice(dec_s.view_of())?
+                hs.rs = .Some(pk)
+            }
+            .Ee => {
+                let re: PublicKey = match hs.re {
+                    .Some(k) => k
+                    .None => fail .MissingRemoteEphemeral
+                }
+                let local_e: KeyPair = clone_keypair_raw(hs.e)
+                defer local_e.wipe()
+                hs_mix_dh(mut hs, local_e, re)?
+            }
+            .Es => {
+                if hs.is_initiator {
+                    let rs: PublicKey = match hs.rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                    let local_e: KeyPair = clone_keypair_raw(hs.e)
+                    defer local_e.wipe()
+                    hs_mix_dh(mut hs, local_e, rs)?
+                } else {
+                    let re: PublicKey = match hs.re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                    let local_s: KeyPair = clone_keypair_raw(hs.s)
+                    defer local_s.wipe()
+                    hs_mix_dh(mut hs, local_s, re)?
+                }
+            }
+            .Se => {
+                if hs.is_initiator {
+                    let re: PublicKey = match hs.re {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteEphemeral
+                    }
+                    let local_s: KeyPair = clone_keypair_raw(hs.s)
+                    defer local_s.wipe()
+                    hs_mix_dh(mut hs, local_s, re)?
+                } else {
+                    let rs: PublicKey = match hs.rs {
+                        .Some(k) => k
+                        .None => fail .MissingRemoteStatic
+                    }
+                    let local_e: KeyPair = clone_keypair_raw(hs.e)
+                    defer local_e.wipe()
+                    hs_mix_dh(mut hs, local_e, rs)?
+                }
+            }
+            .Ss => {
+                let rs: PublicKey = match hs.rs {
+                    .Some(k) => k
+                    .None => fail .MissingRemoteStatic
+                }
+                let local_s: KeyPair = clone_keypair_raw(hs.s)
+                defer local_s.wipe()
+                hs_mix_dh(mut hs, local_s, rs)?
+            }
+            .Psk => {
+                let psk_copy: Psk = clone_psk_raw(hs.psks[hs.psk_index])
+                defer psk_copy.wipe()
+                let psk_view: [u8] = psk_bytes_view(psk_copy)?
+                hs.symmetric.mix_key_and_hash(psk_view)
+                hs.psks[hs.psk_index].wipe()
+                hs.psk_index += 1u64
+            }
+        }
+    }
+
+    let enc_payload: [u8] = message[pos..message.len()]
+    hs.symmetric.decrypt_and_hash_into(enc_payload, mut out) catch {
+        e => {
+            fail_handshake(mut hs)
+            fail e
+        }
+    }
+
+    hs.msg_index += 1u64
+    if hs.msg_index == hs.params.pattern().message_count() {
+        hs.finished = true
+    }
+}
+
+/// Noise `ReadMessage(message)`, returning the decrypted handshake payload as a `Vec<u8>`.
+pub fn HandshakeState.read_message(
+    mut hs: HandshakeState,
+    message: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap: u64 = if message.len() <= MAX_MESSAGE_LEN { message.len() } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    hs.read_message_into(message, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Consumes a completed [[HandshakeState]], splits transport keys via `SymmetricState.split()`,
+/// volatile-wipes all handshake secrets, and returns a [[TransportState]] (Revision 34 §5.3).
+///
+/// For one-way patterns (`N`, `K`, `X`), discards and wipes `c2` so only initiator-to-responder
+/// transport messaging is enabled (§7.4).
+pub fn HandshakeState.into_transport(move hs: HandshakeState) -> TransportState fails { Error } {
+    defer hs.wipe()
+    if hs.wiped { fail .WipedState }
+    if hs.failed { fail .HandshakeFailed }
+    if !hs.finished { fail .HandshakeNotFinished }
+
+    let h_buf: [u8; 64] = [0u8; 64]
+    let hlen: u64 = hs.symmetric.hash_len()
+    let _ = std.slice.copy_bytes(mut h_buf[0..hlen], hs.symmetric.handshake_hash_slice())
+
+    let cipher: CipherChoice = hs.params.cipher()
+    let is_init: bool = hs.is_initiator
+    let one_way: bool = hs.params.pattern().is_one_way()
+    let (c1, c2) = hs.symmetric.split()
+
+    if one_way {
+        c2.wipe()
+        if is_init {
+            return make_transport_state(cipher, move c1, move c2, h_buf, hlen, true, true)
+        } else {
+            return make_transport_state(cipher, move c2, move c1, h_buf, hlen, false, true)
+        }
+    }
+
+    if is_init {
+        make_transport_state(cipher, move c1, move c2, h_buf, hlen, true, false)
+    } else {
+        make_transport_state(cipher, move c2, move c1, h_buf, hlen, false, false)
+    }
+}
+
+/// Transitions `hs` into a fallback handshake pattern (e.g. `IK` -> `XXfallback` for Noise Pipes,
+/// Revision 34 §10.2–§10.4) with an explicit `prologue`.
+///
+/// Reverses roles (original responder becomes the new initiator; original initiator becomes the
+/// new responder), transfers local static and ephemeral keys and the peer's message-0 pre-message
+/// keys as required by `fallback_params`, and volatile-wipes `hs`. Callers using fallback PSK
+/// patterns (such as `XXfallback+psk0`) may call [[HandshakeState.push_psk]] on the returned state
+/// before processing the first fallback message.
+pub fn HandshakeState.into_fallback_with_prologue(
+    move hs: HandshakeState,
+    move fallback_params: ProtocolParams,
+    prologue: [u8],
+) -> HandshakeState fails { Error } {
+    defer hs.wipe()
+    if hs.wiped { fail .WipedState }
+    if hs.finished { fail .InvalidFallback }
+    if !fallback_params.pattern().is_fallback() { fail .InvalidFallback }
+
+    // Fallback is only valid immediately after message 0 (Alice sent msg 0, or Bob processed/failed msg 0).
+    if hs.is_initiator {
+        if hs.msg_index != 1u64 { fail .InvalidFallback }
+    } else {
+        let valid_resp: bool = (hs.msg_index == 0u64 && hs.failed) || (hs.msg_index == 1u64 && !hs.failed)
+        if !valid_resp { fail .InvalidFallback }
+    }
+
+    let new_role: Role = if hs.is_initiator { .Responder } else { .Initiator }
+    let new_is_init: bool = !hs.is_initiator
+
+    let peer_pre_has_s: bool = if new_is_init {
+        tokens_contain_s(fallback_params.pattern().responder_pre_messages())
+    } else {
+        tokens_contain_s(fallback_params.pattern().initiator_pre_messages())
+    }
+    let peer_pre_has_e: bool = if new_is_init {
+        hs_tokens_contain_e(fallback_params.pattern().responder_pre_messages())
+    } else {
+        hs_tokens_contain_e(fallback_params.pattern().initiator_pre_messages())
+    }
+
+    let next_rs: Option<PublicKey> = if peer_pre_has_s { hs.rs } else { .None }
+    let next_re: Option<PublicKey> = if peer_pre_has_e && new_is_init { hs.re } else { .None }
+
+    let next_s: KeyPair = std.crypto.Wipe.wipe_blank()
+    let next_has_s: bool = hs.has_s && !hs.s.is_wiped()
+    if next_has_s {
+        std.crypto.Wipe.wipe_transfer(mut hs.s, mut next_s)
+    }
+
+    let next_e: KeyPair = std.crypto.Wipe.wipe_blank()
+    let next_has_e: bool = hs.has_e && !hs.e.is_wiped()
+    if next_has_e {
+        std.crypto.Wipe.wipe_transfer(mut hs.e, mut next_e)
+    }
+
+    let pro_vec: Vec<u8> = copy_slice_to_vec(prologue)
+    let empty_psks: Vec<Psk> = []
+
+    initialize_handshake_state(
+        move fallback_params,
+        new_role,
+        move pro_vec,
+        mut next_s,
+        next_has_s,
+        mut next_e,
+        next_has_e,
+        next_rs,
+        next_re,
+        mut empty_psks,
+    )?
+}
+
+/// Transitions `hs` into a fallback handshake pattern (e.g. `IK` -> `XXfallback`), reusing `hs`'s
+/// original prologue bytes.
+pub fn HandshakeState.into_fallback(
+    move hs: HandshakeState,
+    move fallback_params: ProtocolParams,
+) -> HandshakeState fails { Error } {
+    let saved_prologue: Vec<u8> = hs.prologue.clone()
+    hs.into_fallback_with_prologue(move fallback_params, saved_prologue.view_of())?
+}

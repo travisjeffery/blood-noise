@@ -1,0 +1,207 @@
+namespace noise;
+
+priv fn assert_parse_fails(name: str, expected: Error) {
+    let got: Result<ProtocolParams, Error> = try { .Ok(ProtocolParams.parse(name)?) } catch { e => .Err(e) }
+    match got {
+        .Err(e) => assert e == expected
+        .Ok(_) => assert false
+    }
+}
+
+priv fn assert_pattern_parts_fail(base: BasePattern, mods: [PatternModifier], expected: Error) {
+    let got: Result<HandshakePattern, Error> = try {
+        .Ok(HandshakePattern.from_parts(base, mods)?)
+    } catch {
+        e => .Err(e)
+    }
+    match got {
+        .Err(e) => assert e == expected
+        .Ok(_) => assert false
+    }
+}
+
+test "params: all 15 fundamental patterns parse and roundtrip with all cipher/hash combos" {
+    let bases: [BasePattern; 15] = [
+        .N, .K, .X,
+        .NN, .NK, .NX,
+        .XN, .XK, .XX,
+        .KN, .KK, .KX,
+        .IN, .IK, .IX,
+    ]
+    let ciphers: [CipherChoice; 2] = [.ChaChaPoly, .AesGcm]
+    let hashes: [HashChoice; 4] = [.Sha256, .Sha512, .Blake2s, .Blake2b]
+
+    for b in bases {
+        for c in ciphers {
+            for h in hashes {
+                let pat: HandshakePattern = HandshakePattern.from_parts(b, [])?
+                let built: ProtocolParams = ProtocolParams.new(move pat, .Curve25519, c, h)?
+                let parsed: ProtocolParams = ProtocolParams.parse(built.name())?
+                assert parsed == built
+                assert parsed.dh() == .Curve25519
+                assert parsed.dh().dh_len() == 32u64
+                assert parsed.cipher() == c
+                assert parsed.hash() == h
+                assert parsed.pattern().base() == b
+                assert parsed.pattern().is_one_way() == b.is_one_way()
+                assert !parsed.pattern().is_psk()
+                assert !parsed.pattern().is_fallback()
+                assert parsed.pattern().psk_count() == 0u64
+                assert std.text.show(parsed) == built.name()
+                assert std.text.show(parsed.pattern()) == b.as_str()
+            }
+        }
+    }
+}
+
+test "params: hash_len and block_len match Revision 34 §12" {
+    assert HashChoice.Sha256.hash_len() == 32u64
+    assert HashChoice.Sha256.block_len() == 64u64
+    assert HashChoice.Sha512.hash_len() == 64u64
+    assert HashChoice.Sha512.block_len() == 128u64
+    assert HashChoice.Blake2s.hash_len() == 32u64
+    assert HashChoice.Blake2s.block_len() == 64u64
+    assert HashChoice.Blake2b.hash_len() == 64u64
+    assert HashChoice.Blake2b.block_len() == 128u64
+}
+
+test "params: token sequences match Revision 34 §7.4 and §7.5" {
+    let xx: HandshakePattern = HandshakePattern.parse("XX")?
+    assert xx.initiator_pre_messages().is_empty()
+    assert xx.responder_pre_messages().is_empty()
+    assert xx.message_count() == 3u64
+    assert xx.message_tokens(0u64) == .Some([.E])
+    assert xx.message_tokens(1u64) == .Some([.E, .Ee, .S, .Es])
+    assert xx.message_tokens(2u64) == .Some([.S, .Se])
+    assert xx.message_tokens(3u64) is .None
+
+    let ik: HandshakePattern = HandshakePattern.parse("IK")?
+    assert ik.initiator_pre_messages().is_empty()
+    assert ik.responder_pre_messages() == [.S]
+    assert ik.message_count() == 2u64
+    assert ik.message_tokens(0u64) == .Some([.E, .Es, .S, .Ss])
+    assert ik.message_tokens(1u64) == .Some([.E, .Ee, .Se])
+
+    let kk: HandshakePattern = HandshakePattern.parse("KK")?
+    assert kk.initiator_pre_messages() == [.S]
+    assert kk.responder_pre_messages() == [.S]
+    assert kk.message_count() == 2u64
+
+    let n_pat: HandshakePattern = HandshakePattern.parse("N")?
+    assert n_pat.is_one_way()
+    assert n_pat.responder_pre_messages() == [.S]
+    assert n_pat.message_count() == 1u64
+    assert n_pat.message_tokens(0u64) == .Some([.E, .Es])
+
+    let k_pat: HandshakePattern = HandshakePattern.parse("K")?
+    assert k_pat.is_one_way()
+    assert k_pat.initiator_pre_messages() == [.S]
+    assert k_pat.responder_pre_messages() == [.S]
+    assert k_pat.message_tokens(0u64) == .Some([.E, .Es, .Ss])
+
+    let x_pat: HandshakePattern = HandshakePattern.parse("X")?
+    assert x_pat.is_one_way()
+    assert x_pat.responder_pre_messages() == [.S]
+    assert x_pat.message_tokens(0u64) == .Some([.E, .Es, .S, .Ss])
+}
+
+test "params: fallback modifier expands all 8 eligible patterns and rejects 7 ineligible" {
+    let xxfb: HandshakePattern = HandshakePattern.parse("XXfallback")?
+    assert xxfb.is_fallback()
+    assert xxfb.initiator_pre_messages().is_empty()
+    assert xxfb.responder_pre_messages() == [.E]
+    assert xxfb.message_count() == 2u64
+    assert xxfb.message_tokens(0u64) == .Some([.E, .Ee, .S, .Se])
+    assert xxfb.message_tokens(1u64) == .Some([.S, .Es])
+    assert xxfb.to_str() == "XXfallback"
+
+    let knfb: HandshakePattern = HandshakePattern.parse("KNfallback")?
+    assert knfb.responder_pre_messages() == [.S, .E]
+    assert knfb.message_count() == 1u64
+    assert knfb.message_tokens(0u64) == .Some([.E, .Ee, .Es])
+
+    let infb: HandshakePattern = HandshakePattern.parse("INfallback")?
+    assert infb.responder_pre_messages() == [.E, .S]
+    assert infb.message_count() == 1u64
+    assert infb.message_tokens(0u64) == .Some([.E, .Ee, .Es])
+
+    let ixfb: HandshakePattern = HandshakePattern.parse("IXfallback")?
+    assert ixfb.responder_pre_messages() == [.E, .S]
+    assert ixfb.message_tokens(0u64) == .Some([.E, .Ee, .Es, .S, .Se])
+
+    let eligible: [BasePattern; 8] = [.NN, .NX, .XN, .XX, .KN, .KX, .IN, .IX]
+    for b in eligible {
+        let p: HandshakePattern = HandshakePattern.from_parts(b, [.Fallback])?
+        assert p.is_fallback()
+    }
+
+    let ineligible: [BasePattern; 7] = [.N, .K, .X, .NK, .XK, .KK, .IK]
+    for b in ineligible {
+        assert_pattern_parts_fail(b, [.Fallback], .InvalidPatternModifiers)
+    }
+}
+
+test "params: PSK modifiers single, multi, and combined with fallback" {
+    let p0: HandshakePattern = HandshakePattern.parse("Npsk0")?
+    assert p0.is_psk()
+    assert p0.psk_count() == 1u64
+    assert p0.message_tokens(0u64) == .Some([.Psk, .E, .Es])
+
+    let p_multi: HandshakePattern = HandshakePattern.parse("XXpsk0+psk1+psk2+psk3")?
+    assert p_multi.is_psk()
+    assert p_multi.psk_count() == 4u64
+    assert p_multi.message_tokens(0u64) == .Some([.Psk, .E, .Psk])
+    assert p_multi.message_tokens(1u64) == .Some([.E, .Ee, .S, .Es, .Psk])
+    assert p_multi.message_tokens(2u64) == .Some([.S, .Se, .Psk])
+    assert p_multi.to_str() == "XXpsk0+psk1+psk2+psk3"
+
+    let p_fb_psk: HandshakePattern = HandshakePattern.parse("XXfallback+psk0+psk2")?
+    assert p_fb_psk.is_fallback()
+    assert p_fb_psk.is_psk()
+    assert p_fb_psk.psk_count() == 2u64
+    assert p_fb_psk.responder_pre_messages() == [.E]
+    assert p_fb_psk.message_tokens(0u64) == .Some([.Psk, .E, .Ee, .S, .Se])
+    assert p_fb_psk.message_tokens(1u64) == .Some([.S, .Es, .Psk])
+    assert p_fb_psk.to_str() == "XXfallback+psk0+psk2"
+    assert p_fb_psk.modifiers() == [.Fallback, .Psk0, .Psk2]
+}
+
+test "params: invalid protocol names and modifiers return specific errors" {
+    assert_parse_fails("", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX_25519_ChaChaPoly", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX_25519_ChaChaPoly_SHA256_EXTRA", .InvalidProtocolName)
+    assert_parse_fails("NoisePSK_XX_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise__25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX__ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX_25519__SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX_25519_ChaChaPoly_", .InvalidProtocolName)
+    assert_parse_fails("Noise_xx_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XX+psk0_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XXpsk0+_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XXpsk0++psk1_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+    assert_parse_fails("Noise_XXpsk0+Psk1_25519_ChaChaPoly_SHA256", .InvalidProtocolName)
+
+    assert_parse_fails("Noise_ZZ_25519_ChaChaPoly_SHA256", .UnsupportedPattern)
+    assert_parse_fails("Noise_XX1_25519_ChaChaPoly_SHA256", .UnsupportedPattern)
+    assert_parse_fails("Noise_XXfoo_25519_ChaChaPoly_SHA256", .UnsupportedModifier)
+    assert_parse_fails("Noise_XXpsk4_25519_ChaChaPoly_SHA256", .UnsupportedModifier)
+    assert_parse_fails("Noise_XXpsk2+psk0_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_XXpsk0+fallback_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_XXpsk0+psk0_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_Npsk2_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_NNpsk3_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_XXfallback+psk3_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+    assert_parse_fails("Noise_IKfallback_25519_ChaChaPoly_SHA256", .InvalidPatternModifiers)
+
+    assert_parse_fails("Noise_XX_448_ChaChaPoly_SHA256", .UnsupportedDh)
+    assert_parse_fails("Noise_XX_25519_XChaChaPoly_SHA256", .UnsupportedCipher)
+    assert_parse_fails("Noise_XX_25519_ChaChaPoly_SHA3", .UnsupportedHash)
+
+    // Over 255-byte protocol name rejected.
+    let long_name: str = "Noise_XX_25519_ChaChaPoly_"
+    for _i in 0u64..240u64 {
+        long_name.push("A")
+    }
+    assert long_name.len() > MAX_PROTOCOL_NAME_LEN
+    assert_parse_fails(long_name, .InvalidProtocolName)
+}

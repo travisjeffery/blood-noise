@@ -1,0 +1,271 @@
+/// Runnable end-to-end showcase for `blood-noise` (`Noise_XX`, `Noise_IKpsk2`, Noise Pipes
+/// `IK -> XXfallback`, and one-way `Noise_N`).
+///
+/// NOTE: Demo keys below are fixed deterministic seeds so this example needs only `[.Stdio]`.
+/// Real applications must generate fresh 32-byte private keys from `std.sys.Random`.
+namespace noise_examples;
+
+/// Derives a deterministic 32-byte demo key seed from `tag` (for illustration only).
+priv fn demo_seed(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = ((i * 7u64 + tag.to_u64() * 31u64 + 13u64) & 0xffu64).to_u8()
+    }
+    out
+}
+
+/// Runs a mutual-authentication `Noise_XX_25519_ChaChaPoly_SHA256` handshake, verifies remote
+/// static keys and channel-binding handshake hashes, exchanges bidirectional transport messages,
+/// and demonstrates post-handshake `rekey`.
+pub fn run_xx_demo() -> str fails { noise.Error } {
+    let proto: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+    let prologue: [u8] = b"blood-noise-demo-v1"
+
+    let alice_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(1u8))
+    let bob_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(2u8))
+    defer alice_s.wipe()
+    defer bob_s.wipe()
+
+    let alice_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(3u8))
+    let bob_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(4u8))
+
+    let alice: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_prologue(prologue)
+        .with_local_static(alice_s)
+        .with_local_ephemeral(move alice_e)
+        .build_initiator()?
+
+    let bob: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_prologue(prologue)
+        .with_local_static(bob_s)
+        .with_local_ephemeral(move bob_e)
+        .build_responder()?
+
+    // -> e
+    let m1: Vec<u8> = alice.write_message(b"client-hello")?
+    let p1: Vec<u8> = bob.read_message(m1.view_of())?
+
+    // <- e, ee, s, es
+    let m2: Vec<u8> = bob.write_message(b"server-hello")?
+    let p2: Vec<u8> = alice.read_message(m2.view_of())?
+
+    // -> s, se
+    let m3: Vec<u8> = alice.write_message(b"client-finish")?
+    let p3: Vec<u8> = bob.read_message(m3.view_of())?
+
+    let bob_pub: noise.PublicKey = bob_s.public_key()?
+    let alice_pub: noise.PublicKey = alice_s.public_key()?
+    assert alice.remote_static() == .Some(bob_pub)
+    assert bob.remote_static() == .Some(alice_pub)
+    assert alice.is_handshake_finished() && bob.is_handshake_finished()
+
+    let alice_tx: noise.TransportState = alice.into_transport()?
+    let bob_tx: noise.TransportState = bob.into_transport()?
+    defer alice_tx.wipe()
+    defer bob_tx.wipe()
+
+    let h_alice: Vec<u8> = alice_tx.handshake_hash()?
+    let h_bob: Vec<u8> = bob_tx.handshake_hash()?
+    assert h_alice == h_bob
+
+    // Bidirectional transport messages
+    let ct1: Vec<u8> = alice_tx.write_message(b"ping over Noise XX")?
+    let pt1: Vec<u8> = bob_tx.read_message(ct1.view_of())?
+    let ct2: Vec<u8> = bob_tx.write_message(b"pong over Noise XX")?
+    let pt2: Vec<u8> = alice_tx.read_message(ct2.view_of())?
+
+    // Coordinated rekey on both sides
+    alice_tx.rekey_outgoing()?
+    bob_tx.rekey_incoming()?
+    let ct3: Vec<u8> = alice_tx.write_message(b"post-rekey secret")?
+    let pt3: Vec<u8> = bob_tx.read_message(ct3.view_of())?
+
+    let h_hex: str = std.enc.hex_str(h_alice.view_of()[0..8])
+    let n1: u64 = p1.len() + p2.len() + p3.len()
+    let n2: u64 = pt1.len() + pt2.len() + pt3.len()
+    "XX ok: hash_prefix=${h_hex}, handshake_payload_bytes=${std.text.show(n1)}, transport_bytes=${std.text.show(n2)}"
+}
+
+/// Runs `Noise_IKpsk2_25519_AESGCM_BLAKE2b` where the responder supplies the PSK dynamically
+/// via `push_psk` after decrypting the initiator's static public key in message 1.
+pub fn run_ikpsk2_demo() -> str fails { noise.Error } {
+    let proto: str = "Noise_IKpsk2_25519_AESGCM_BLAKE2b"
+    let alice_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(11u8))
+    let bob_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(12u8))
+    let psk: noise.Psk = noise.Psk.from_bytes(demo_seed(99u8))
+    defer alice_s.wipe()
+    defer bob_s.wipe()
+    defer psk.wipe()
+
+    let bob_pub: noise.PublicKey = bob_s.public_key()?
+    let alice_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(13u8))
+    let bob_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(14u8))
+
+    let alice: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_local_static(alice_s)
+        .with_local_ephemeral(move alice_e)
+        .with_remote_static(bob_pub)
+        .with_psk(psk)
+        .build_initiator()?
+
+    // Bob does not set the PSK until he learns Alice's static key from message 1.
+    let bob: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_local_static(bob_s)
+        .with_local_ephemeral(move bob_e)
+        .build_responder()?
+
+    let m1: Vec<u8> = alice.write_message(b"0-rtt request")?
+    let p1: Vec<u8> = bob.read_message(m1.view_of())?
+    assert bob.remote_static() == .Some(alice_s.public_key()?)
+
+    // Look up Alice's pairwise PSK and inject it before sending message 2 (`<- e, ee, se, psk`).
+    bob.push_psk(psk)?
+    let m2: Vec<u8> = bob.write_message(b"authenticated response")?
+    let p2: Vec<u8> = alice.read_message(m2.view_of())?
+
+    let alice_tx: noise.TransportState = alice.into_transport()?
+    let bob_tx: noise.TransportState = bob.into_transport()?
+    defer alice_tx.wipe()
+    defer bob_tx.wipe()
+
+    // Demonstrate out-of-order nonce handling (§11.4).
+    alice_tx.set_sending_nonce(42u64)?
+    bob_tx.set_receiving_nonce(42u64)?
+    let ct: Vec<u8> = alice_tx.write_message(b"datagram #42")?
+    let pt: Vec<u8> = bob_tx.read_message(ct.view_of())?
+
+    assert p1.view_of() == b"0-rtt request"
+    assert p2.view_of() == b"authenticated response"
+    assert pt.view_of() == b"datagram #42"
+    "IKpsk2 ok: dynamic PSK + out-of-order nonce 42 verified"
+}
+
+/// Runs a Noise Pipes (`IK` -> `XXfallback`) scenario where Alice attempts 0-RTT `IK` with a
+/// stale server static key, Bob fails decryption and switches to `XXfallback`, and both complete
+/// the fallback handshake into transport mode.
+pub fn run_noise_pipes_demo() -> str fails { noise.Error } {
+    let ik: noise.ProtocolParams = noise.ProtocolParams.parse("Noise_IK_25519_ChaChaPoly_SHA256")?
+    let xx_fb_bob: noise.ProtocolParams = noise.ProtocolParams.parse("Noise_XXfallback_25519_ChaChaPoly_SHA256")?
+    let xx_fb_alice: noise.ProtocolParams = noise.ProtocolParams.parse("Noise_XXfallback_25519_ChaChaPoly_SHA256")?
+
+    let alice_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(21u8))
+    let bob_old_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(22u8))
+    let bob_new_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(23u8))
+    defer alice_s.wipe()
+    defer bob_old_s.wipe()
+    defer bob_new_s.wipe()
+
+    let alice_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(24u8))
+    let bob_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(25u8))
+
+    // Alice tries 0-RTT IK using Bob's rotated/stale static public key.
+    let alice_ik: noise.HandshakeState = noise.Builder.new(move ik)
+        .with_prologue(b"pipes-v1")
+        .with_local_static(alice_s)
+        .with_local_ephemeral(move alice_e)
+        .with_remote_static(bob_old_s.public_key()?)
+        .build_initiator()?
+
+    let bob_ik: noise.HandshakeState = noise.Builder.from_name("Noise_IK_25519_ChaChaPoly_SHA256")?
+        .with_prologue(b"pipes-v1")
+        .with_local_static(bob_new_s)
+        .with_local_ephemeral(move bob_e)
+        .build_responder()?
+
+    let m1: Vec<u8> = alice_ik.write_message(b"optimistic 0-rtt")?
+
+    // Bob fails decryption because Alice used his old static key.
+    let failed: bool = try {
+        let _ = bob_ik.read_message(m1.view_of())?
+        false
+    } catch {
+        noise.Error.DecryptionFailed => true
+        e => fail e
+    }
+    assert failed && bob_ik.is_failed()
+
+    // Bob switches to XXfallback (becoming the new initiator) and sends his real static key.
+    let bob_fb: noise.HandshakeState = bob_ik.into_fallback(move xx_fb_bob)?
+    let m2: Vec<u8> = bob_fb.write_message(b"fallback-with-new-key")?
+
+    // Alice detects fallback and switches to XXfallback (becoming the new responder).
+    let alice_fb: noise.HandshakeState = alice_ik.into_fallback(move xx_fb_alice)?
+    let p2: Vec<u8> = alice_fb.read_message(m2.view_of())?
+    assert p2.view_of() == b"fallback-with-new-key"
+    assert alice_fb.remote_static() == .Some(bob_new_s.public_key()?)
+
+    let m3: Vec<u8> = alice_fb.write_message(b"alice-confirmed")?
+    let p3: Vec<u8> = bob_fb.read_message(m3.view_of())?
+    assert p3.view_of() == b"alice-confirmed"
+    assert bob_fb.remote_static() == .Some(alice_s.public_key()?)
+
+    let bob_tx: noise.TransportState = bob_fb.into_transport()?
+    let alice_tx: noise.TransportState = alice_fb.into_transport()?
+    defer bob_tx.wipe()
+    defer alice_tx.wipe()
+
+    let ct: Vec<u8> = bob_tx.write_message(b"recovered transport")?
+    let pt: Vec<u8> = alice_tx.read_message(ct.view_of())?
+    assert pt.view_of() == b"recovered transport"
+    "Noise Pipes ok: IK -> XXfallback recovered rotated server key"
+}
+
+/// Runs a one-way `Noise_N_25519_ChaChaPoly_BLAKE2s` sealed message exchange.
+pub fn run_one_way_n_demo() -> str fails { noise.Error } {
+    let proto: str = "Noise_N_25519_ChaChaPoly_BLAKE2s"
+    let bob_s: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(31u8))
+    defer bob_s.wipe()
+    let alice_e: noise.KeyPair = noise.KeyPair.from_private_bytes(demo_seed(32u8))
+
+    let alice: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_local_ephemeral(move alice_e)
+        .with_remote_static(bob_s.public_key()?)
+        .build_initiator()?
+    let bob: noise.HandshakeState = noise.Builder.from_name(proto)?
+        .with_local_static(bob_s)
+        .build_responder()?
+
+    let sealed: Vec<u8> = alice.write_message(b"sealed one-way alert")?
+    let opened: Vec<u8> = bob.read_message(sealed.view_of())?
+    assert opened.view_of() == b"sealed one-way alert"
+
+    let alice_tx: noise.TransportState = alice.into_transport()?
+    let bob_tx: noise.TransportState = bob.into_transport()?
+    defer alice_tx.wipe()
+    defer bob_tx.wipe()
+
+    let ct: Vec<u8> = alice_tx.write_message(b"follow-up unidirectional message")?
+    let pt: Vec<u8> = bob_tx.read_message(ct.view_of())?
+    assert pt.view_of() == b"follow-up unidirectional message"
+    assert alice_tx.can_write() && !alice_tx.can_read()
+    assert bob_tx.can_read() && !bob_tx.can_write()
+    "One-way N ok: unidirectional sealed + transport verified"
+}
+
+/// Entrypoint running all `blood-noise` demonstrations.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let lines: Vec<str> = try {
+        [
+            run_xx_demo()?,
+            run_ikpsk2_demo()?,
+            run_noise_pipes_demo()?,
+            run_one_way_n_demo()?,
+        ]
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("noise_examples error: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+
+    for line in lines {
+        let row: str = "${line}\n"
+        std.sys.Stdio.write_out(row) catch {
+            e => {
+                std.sys.Stdio.eprintln("noise_examples write error: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

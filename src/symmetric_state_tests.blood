@@ -1,0 +1,144 @@
+namespace noise;
+
+test "symmetric_state: InitializeSymmetric pads <= HASHLEN and hashes > HASHLEN" {
+    // Exact 32 bytes for SHA256 -> copied directly, NOT hashed.
+    let name32: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+    assert name32.len() == 32u64
+    let s32: SymmetricState = SymmetricState.initialize(name32, .ChaChaPoly, .Sha256)
+    defer s32.wipe()
+    assert s32.cipher() == .ChaChaPoly
+    assert s32.hash_choice() == .Sha256
+    assert s32.hash_len() == 32u64
+    assert s32.hash_len() <= MAX_HASH_LEN
+    assert !s32.has_key()
+    assert std.text.show(s32) == "<REDACTED>"
+    let name32_bytes: [u8] = name32
+    assert s32.handshake_hash_slice() == name32_bytes
+
+    // Short (< 32 bytes) -> right zero-padded to 32 bytes.
+    let short_name: str = "Noise_N_25519_AESGCM_SHA256"
+    assert short_name.len() == 27u64
+    let s_short: SymmetricState = SymmetricState.initialize(short_name, .AesGcm, .Sha256)
+    defer s_short.wipe()
+    let expected_pad: [u8; 32] = [0u8; 32]
+    let short_raw: [u8] = short_name
+    let _ = std.slice.copy_bytes(mut expected_pad[0..27], short_raw)
+    assert s_short.handshake_hash_slice() == expected_pad
+
+    // > 32 bytes for SHA256 -> HASH(protocol_name).
+    let long32: str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256"
+    assert long32.len() == 36u64
+    let s_long32: SymmetricState = SymmetricState.initialize(long32, .ChaChaPoly, .Sha256)
+    defer s_long32.wipe()
+    let long32_raw: [u8] = long32
+    assert s_long32.get_handshake_hash() == hash(.Sha256, long32_raw)
+
+    // 36 bytes <= 64 for SHA512 -> right zero-padded to 64 bytes.
+    let s_pad64: SymmetricState = SymmetricState.initialize(long32, .ChaChaPoly, .Sha512)
+    defer s_pad64.wipe()
+    assert s_pad64.hash_len() == 64u64
+    let exp64: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut exp64[0..36], long32_raw)
+    assert s_pad64.handshake_hash_slice() == exp64
+
+    // > 64 bytes for BLAKE2b -> HASH(protocol_name).
+    let long65: str = "Noise_XXfallback+psk0+psk1+psk2_25519_ChaChaPoly_BLAKE2b_extended"
+    assert long65.len() == 65u64
+    let s_long64: SymmetricState = SymmetricState.initialize(long65, .ChaChaPoly, .Blake2b)
+    defer s_long64.wipe()
+    let long65_raw: [u8] = long65
+    assert s_long64.get_handshake_hash() == hash(.Blake2b, long65_raw)
+}
+
+test "symmetric_state: MixHash, MixKey, MixKeyAndHash, Encrypt/DecryptAndHash, and Split" {
+    let hashes: [HashChoice; 4] = [.Sha256, .Sha512, .Blake2s, .Blake2b]
+    for h in hashes {
+        let p: ProtocolParams = ProtocolParams.new(
+            HandshakePattern.from_parts(.XX, [])?,
+            .Curve25519,
+            .ChaChaPoly,
+            h,
+        )?
+        let a: SymmetricState = SymmetricState.from_params(p)
+        let b: SymmetricState = SymmetricState.from_params(p)
+        defer a.wipe()
+        defer b.wipe()
+
+        // Unkeyed EncryptAndHash / DecryptAndHash passes plaintext through and mixes hash.
+        let ct0: Vec<u8> = a.encrypt_and_hash(b"prologue-msg")?
+        assert ct0.view_of() == b"prologue-msg"
+        let pt0: Vec<u8> = b.decrypt_and_hash(ct0.view_of())?
+        assert pt0.view_of() == b"prologue-msg"
+        assert a.get_handshake_hash() == b.get_handshake_hash()
+
+        // MixKey activates encryption.
+        a.mix_key(b"shared-secret-32-bytes-012345678")
+        b.mix_key(b"shared-secret-32-bytes-012345678")
+        assert a.has_key() && b.has_key()
+
+        let ct1: Vec<u8> = a.encrypt_and_hash(b"encrypted-after-mix-key")?
+        assert ct1.len() == 23u64 + TAG_LEN
+
+        // Failed DecryptAndHash must NOT modify `b`'s handshake hash `h`!
+        let h_before: Vec<u8> = b.get_handshake_hash()
+        let bad_ct: Vec<u8> = ct1.clone()
+        bad_ct[0] = bad_ct[0] ^ 0x80u8
+        let err: Result<Vec<u8>, Error> = try {
+            .Ok(b.decrypt_and_hash(bad_ct.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert err == .Err(.DecryptionFailed)
+        assert b.get_handshake_hash() == h_before
+
+        // Authentic DecryptAndHash succeeds and matches handshake hash.
+        let pt1: Vec<u8> = b.decrypt_and_hash(ct1.view_of())?
+        assert pt1.view_of() == b"encrypted-after-mix-key"
+        assert a.get_handshake_hash() == b.get_handshake_hash()
+
+        // MixKeyAndHash updates ck, h, and k together.
+        a.mix_key_and_hash(b"preshared-key-32-bytes-012345678")
+        b.mix_key_and_hash(b"preshared-key-32-bytes-012345678")
+        assert a.get_handshake_hash() == b.get_handshake_hash()
+
+        let ct2: Vec<u8> = a.encrypt_and_hash(b"post-psk")?
+        let pt2: Vec<u8> = b.decrypt_and_hash(ct2.view_of())?
+        assert pt2.view_of() == b"post-psk"
+        assert a.get_handshake_hash() == b.get_handshake_hash()
+
+        // Split produces matching (c1, c2) pairs where c1 != c2.
+        let (a1, a2) = a.split()
+        let (b1, b2) = b.split()
+        defer a1.wipe()
+        defer a2.wipe()
+        defer b1.wipe()
+        defer b2.wipe()
+
+        let m_ab: Vec<u8> = a1.encrypt_with_ad(b"", b"i-to-r")?
+        assert b1.decrypt_with_ad(b"", m_ab.view_of())?.view_of() == b"i-to-r"
+
+        // Cross-direction key must fail decryption.
+        let cross: Result<Vec<u8>, Error> = try {
+            .Ok(b2.decrypt_with_ad(b"", m_ab.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert cross == .Err(.DecryptionFailed)
+
+        let m_ba: Vec<u8> = b2.encrypt_with_ad(b"", b"r-to-i")?
+        assert a2.decrypt_with_ad(b"", m_ba.view_of())?.view_of() == b"r-to-i"
+    }
+}
+
+test "symmetric_state: wipe marks wiped and fails encrypt/decrypt with WipedState" {
+    let s: SymmetricState = SymmetricState.initialize("Noise_NN_25519_ChaChaPoly_SHA256", .ChaChaPoly, .Sha256)
+    s.mix_key(b"01234567890123456789012345678901")
+    s.wipe()
+    assert s.is_wiped()
+    assert !s.has_key()
+
+    let e1: Result<Vec<u8>, Error> = try { .Ok(s.encrypt_and_hash(b"hi")?) } catch { e => .Err(e) }
+    assert e1 == .Err(.WipedState)
+    let e2: Result<Vec<u8>, Error> = try { .Ok(s.decrypt_and_hash(b"0123456789abcdef")?) } catch { e => .Err(e) }
+    assert e2 == .Err(.WipedState)
+}

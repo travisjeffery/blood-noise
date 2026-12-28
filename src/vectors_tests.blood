@@ -1,0 +1,1694 @@
+/// Official Noise Protocol Framework (Revision 34) interoperability test vectors sourced from
+/// Cacophony (`cacophony.txt`), Snow (`snow.txt`), and Noise-C (`noise-c-fallback.txt`).
+namespace noise;
+
+priv struct VectorMsg {
+    payload_hex: str
+    ciphertext_hex: str
+}
+
+priv struct StandardVector {
+    protocol_name: str
+    init_prologue_hex: str
+    resp_prologue_hex: str
+    init_static_hex: str
+    init_ephemeral_hex: str
+    init_remote_static_hex: str
+    resp_static_hex: str
+    resp_ephemeral_hex: str
+    resp_remote_static_hex: str
+    init_psks_hex: Vec<str>
+    resp_psks_hex: Vec<str>
+    handshake_hash_hex: str
+    messages: Vec<VectorMsg>
+}
+
+priv struct FallbackVector {
+    initial_protocol: str
+    fallback_protocol: str
+    init_prologue_hex: str
+    resp_prologue_hex: str
+    init_static_hex: str
+    init_ephemeral_hex: str
+    init_remote_static_hex: str
+    resp_static_hex: str
+    resp_ephemeral_hex: str
+    handshake_hash_hex: str
+    messages: Vec<VectorMsg>
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s.is_empty() { return [] }
+    std.enc.hex_decode_vec(s)?
+}
+
+priv fn decode_keypair(s: str) -> KeyPair fails { Error, std.Malformed } {
+    let raw: Vec<u8> = decode_hex(s)?
+    KeyPair.from_private_slice(raw.view_of())?
+}
+
+priv fn decode_pubkey(s: str) -> PublicKey fails { Error, std.Malformed } {
+    let raw: Vec<u8> = decode_hex(s)?
+    PublicKey.from_slice(raw.view_of())?
+}
+
+priv fn decode_psk(s: str) -> Psk fails { Error, std.Malformed } {
+    let raw: Vec<u8> = decode_hex(s)?
+    Psk.from_slice(raw.view_of())?
+}
+
+priv fn verify_standard_vector(v: StandardVector) fails { Error, std.Malformed } {
+    let init_pro: Vec<u8> = decode_hex(v.init_prologue_hex)?
+    let resp_pro: Vec<u8> = decode_hex(v.resp_prologue_hex)?
+
+    let init_b: Builder = Builder.from_name(v.protocol_name)?
+        .with_prologue(init_pro.view_of())
+    if !v.init_static_hex.is_empty() {
+        let kp: KeyPair = decode_keypair(v.init_static_hex)?
+        defer kp.wipe()
+        init_b = init_b.with_local_static(kp)
+    }
+    if !v.init_ephemeral_hex.is_empty() {
+        let kp: KeyPair = decode_keypair(v.init_ephemeral_hex)?
+        init_b = init_b.with_local_ephemeral(move kp)
+    }
+    if !v.init_remote_static_hex.is_empty() {
+        init_b = init_b.with_remote_static(decode_pubkey(v.init_remote_static_hex)?)
+    }
+    for p_hex in v.init_psks_hex {
+        let psk: Psk = decode_psk(p_hex)?
+        defer psk.wipe()
+        init_b = init_b.with_psk(psk)
+    }
+
+    let resp_b: Builder = Builder.from_name(v.protocol_name)?
+        .with_prologue(resp_pro.view_of())
+    if !v.resp_static_hex.is_empty() {
+        let kp: KeyPair = decode_keypair(v.resp_static_hex)?
+        defer kp.wipe()
+        resp_b = resp_b.with_local_static(kp)
+    }
+    if !v.resp_ephemeral_hex.is_empty() {
+        let kp: KeyPair = decode_keypair(v.resp_ephemeral_hex)?
+        resp_b = resp_b.with_local_ephemeral(move kp)
+    }
+    if !v.resp_remote_static_hex.is_empty() {
+        resp_b = resp_b.with_remote_static(decode_pubkey(v.resp_remote_static_hex)?)
+    }
+    for p_hex in v.resp_psks_hex {
+        let psk: Psk = decode_psk(p_hex)?
+        defer psk.wipe()
+        resp_b = resp_b.with_psk(psk)
+    }
+
+    let init: HandshakeState = init_b.build_initiator()?
+    let resp: HandshakeState = resp_b.build_responder()?
+    let one_way: bool = init.params().pattern().is_one_way()
+    let hs_count: u64 = init.params().pattern().message_count()
+
+    for idx in 0u64..hs_count {
+        let payload: Vec<u8> = decode_hex(v.messages[idx].payload_hex)?
+        let expected_ct: Vec<u8> = decode_hex(v.messages[idx].ciphertext_hex)?
+        if (idx % 2u64) == 0u64 {
+            let ct: Vec<u8> = init.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = resp.read_message(ct.view_of())?
+            assert pt == payload
+        } else {
+            let ct: Vec<u8> = resp.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = init.read_message(ct.view_of())?
+            assert pt == payload
+        }
+    }
+
+    assert init.is_handshake_finished()
+    assert resp.is_handshake_finished()
+
+    let init_tx: TransportState = init.into_transport()?
+    let resp_tx: TransportState = resp.into_transport()?
+    defer init_tx.wipe()
+    defer resp_tx.wipe()
+
+    let h_init: Vec<u8> = init_tx.handshake_hash()?
+    let h_resp: Vec<u8> = resp_tx.handshake_hash()?
+    assert h_init == h_resp
+    if !v.handshake_hash_hex.is_empty() {
+        assert h_init == decode_hex(v.handshake_hash_hex)?
+    }
+
+    // Verify all post-handshake transport messages.
+    for idx in hs_count..v.messages.len() {
+        let payload: Vec<u8> = decode_hex(v.messages[idx].payload_hex)?
+        let expected_ct: Vec<u8> = decode_hex(v.messages[idx].ciphertext_hex)?
+        let init_sends: bool = one_way || ((idx % 2u64) == 0u64)
+        if init_sends {
+            let ct: Vec<u8> = init_tx.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = resp_tx.read_message(ct.view_of())?
+            assert pt == payload
+        } else {
+            let ct: Vec<u8> = resp_tx.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = init_tx.read_message(ct.view_of())?
+            assert pt == payload
+        }
+    }
+}
+
+priv fn verify_fallback_vector(v: FallbackVector) fails { Error, std.Malformed } {
+    let init_pro: Vec<u8> = decode_hex(v.init_prologue_hex)?
+    let resp_pro: Vec<u8> = decode_hex(v.resp_prologue_hex)?
+    let init_s: KeyPair = decode_keypair(v.init_static_hex)?
+    let resp_s: KeyPair = decode_keypair(v.resp_static_hex)?
+    defer init_s.wipe()
+    defer resp_s.wipe()
+    let init_e: KeyPair = decode_keypair(v.init_ephemeral_hex)?
+    let resp_e: KeyPair = decode_keypair(v.resp_ephemeral_hex)?
+    let init_rs: PublicKey = decode_pubkey(v.init_remote_static_hex)?
+
+    // Initial IK handshake attempt (Alice has stale remote static key).
+    let alice_ik: HandshakeState = Builder.from_name(v.initial_protocol)?
+        .with_prologue(init_pro.view_of())
+        .with_local_static(init_s)
+        .with_local_ephemeral(move init_e)
+        .with_remote_static(init_rs)
+        .build_initiator()?
+
+    let bob_ik: HandshakeState = Builder.from_name(v.initial_protocol)?
+        .with_prologue(resp_pro.view_of())
+        .with_local_static(resp_s)
+        .with_local_ephemeral(move resp_e)
+        .build_responder()?
+
+    // Message 0: Alice sends IK message 0; Bob fails decryption.
+    let p0: Vec<u8> = decode_hex(v.messages[0].payload_hex)?
+    let exp_ct0: Vec<u8> = decode_hex(v.messages[0].ciphertext_hex)?
+    let ct0: Vec<u8> = alice_ik.write_message(p0.view_of())?
+    assert ct0 == exp_ct0
+
+    let bob_read0: Result<Vec<u8>, Error> = try {
+        .Ok(bob_ik.read_message(ct0.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bob_read0 == .Err(.DecryptionFailed)
+    assert bob_ik.is_failed()
+
+    // Both parties switch to XXfallback (Bob becomes initiator, Alice becomes responder).
+    let fb_params_bob: ProtocolParams = ProtocolParams.parse(v.fallback_protocol)?
+    let fb_params_alice: ProtocolParams = ProtocolParams.parse(v.fallback_protocol)?
+    let bob_fb: HandshakeState = bob_ik.into_fallback(move fb_params_bob)?
+    let alice_fb: HandshakeState = alice_ik.into_fallback(move fb_params_alice)?
+
+    // Message 1: Bob sends XXfallback message 0; Alice reads it.
+    let p1: Vec<u8> = decode_hex(v.messages[1].payload_hex)?
+    let exp_ct1: Vec<u8> = decode_hex(v.messages[1].ciphertext_hex)?
+    let ct1: Vec<u8> = bob_fb.write_message(p1.view_of())?
+    assert ct1 == exp_ct1
+    let dec1: Vec<u8> = alice_fb.read_message(ct1.view_of())?
+    assert dec1 == p1
+
+    // Message 2: Alice sends XXfallback message 1; Bob reads it.
+    let p2: Vec<u8> = decode_hex(v.messages[2].payload_hex)?
+    let exp_ct2: Vec<u8> = decode_hex(v.messages[2].ciphertext_hex)?
+    let ct2: Vec<u8> = alice_fb.write_message(p2.view_of())?
+    assert ct2 == exp_ct2
+    let dec2: Vec<u8> = bob_fb.read_message(ct2.view_of())?
+    assert dec2 == p2
+
+    assert bob_fb.is_handshake_finished()
+    assert alice_fb.is_handshake_finished()
+
+    let bob_tx: TransportState = bob_fb.into_transport()?
+    let alice_tx: TransportState = alice_fb.into_transport()?
+    defer bob_tx.wipe()
+    defer alice_tx.wipe()
+
+    let h_bob: Vec<u8> = bob_tx.handshake_hash()?
+    let h_alice: Vec<u8> = alice_tx.handshake_hash()?
+    assert h_bob == h_alice
+    assert h_bob == decode_hex(v.handshake_hash_hex)?
+
+    // Transport messages (msg 3: Bob -> Alice via c1, msg 4: Alice -> Bob via c2, msg 5: Bob -> Alice via c1).
+    for idx in 3u64..v.messages.len() {
+        let payload: Vec<u8> = decode_hex(v.messages[idx].payload_hex)?
+        let expected_ct: Vec<u8> = decode_hex(v.messages[idx].ciphertext_hex)?
+        if (idx % 2u64) == 1u64 {
+            let ct: Vec<u8> = bob_tx.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = alice_tx.read_message(ct.view_of())?
+            assert pt == payload
+        } else {
+            let ct: Vec<u8> = alice_tx.write_message(payload.view_of())?
+            assert ct == expected_ct
+            let pt: Vec<u8> = bob_tx.read_message(ct.view_of())?
+            assert pt == payload
+        }
+    }
+}
+
+test "vectors cacophony: Noise_N_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_N_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "6497ab83a10e5d03b42e6f770738f62f91584b0b589380fddff642b141af56b6",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794430db5925e72ccdb0333fb13bd1f920cc34627b8fe30f81383a15d67a9ba306ca" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "b9546f9f6bc43ff1ab776874425ddd59a45f6294633df65c8e55ee14cbc175" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "4732bd7c598a84a15a477ce67562f54bc4fac4ef04ea178c5796c9" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "2fbd9d4fd39df3bbfc22b63525ba454cdd65d1cf9b3ae658612f5f" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "81619224c9c0d7ec75eb670b7d3154b8f97bfbd07cf0fe3df2f538b7d19dc5f21e" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "8c21c98a5236dad958a67c39829d1bfcfcb0d529af864b17902185f56f3cb7bd86998ddc29" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_K_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_K_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "502720f26ede163c92f7c906ace261cb588c592c335b49616e5a2fe164c325584d55e16329cb7b6541beb948bdcd446fa40867f6b0b4961a856e206304285cb6",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944580e6c0a44124624fa494afe116cf1b9ca62039867a57b7eda14d2c1915ff6ce" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "9c49476aa746bc8f1d75e69bf46774e537d88b1152e8dd385e369a6e8ff267" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "9d166ba833e2e621810df98b99b1437ed58794d2d1308e4958060e" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "57f64a1f64c88f78f1b3d3513839f33fb6323f535bce53b86d1d98" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "f8de03b4d223298811bd2f7ece8337ea706f8ed3965349c118983c9bc733dfa9b1" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "37d9552cbe2fa2f805028a43da90f4bab20f79dc2161df601b6395ae858e88356062c660fb" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_X_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_X_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "f781a940343a817adc2483932dd05e7036171cdcf1d0a0bf0cd869f7aa557c6a",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79448bc3b729d16d3944f1bfae9fa98e0d306234bfadc44880f99a69c6e55b6c1458e9c9dacab3f29aac44b435c57dc436d0830ae461a4479228789a38085be55b13e0128564987994de842e73dd0a5c328b" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "aee89720731c98ccf15f4495ae3f6f2f7ed8e2164a1494c9e785b076e69cfc" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "c88787701dc4365fe9dee7c0f23d91afdc214a459eadbc9f1d0220" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "d784542b85444798fb7d5bd1317f61ad701b43dd63fe3503efb267" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "fd60a2da59e84a83e247f291752c71036b01f5ca996d8c24f324bf9260b6809d02" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "1897139789b0cf8063b7ae9eba73d1e49e753ab7bb3f19316e54d3e20c69f25e819789c85f" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_NN_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NN_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "25b3d1154146a2e058e4db548e0841992cf33a972d5b85a908e4fb8f14b6d94f4987e17baa330c93dd842d6eda030cd47190c60d7c862574078779aba1302a2e",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d10cf8ef4ab895bed3e4673211f0c9337039d63a450c7b28196b8a0ebade00" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "e50ec882703a1f34bf4957d8cafd036d34e02930f672f424c676e1" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "35bb2a728d3e8e5f47781d486089e4a37c5c2e4261256f44569a9f" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "69ee82006e16b79438a34ad9de37ee44d83c267e355750ecf49f194b5c50403030" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "c568b641b01d2f644f2a890538c359915ca50552e55129c029d3721866c2646a7af3fd1eff" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_NK_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NK_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "f8a87aa8add4fea6e33365b89637486c2f6564546ce29d1df9ce9abf78c507d7",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794475ab4d66d222457dd414bc5f296bc7b4078cc7d72af5192628b68bca7d28844b" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884303c7d89310502baa8299520ba451624c3c0492e2698f8d457c32400b91fd8a" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "304f70c37c93573099228016d54cb15213af94eb598d1b17df1153" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "a1bf6c954529f29b31d8ae9f67d2c18dbd332aa1a0918690c6d80b" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "2e8f3e51888360b2b2d83a64dde9943c7dd3c5e84ac7c4b4e2d5cfc025b6c854d3" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "8498bf41212a8b87c9eeb408274c75b3558fd0530865b5a7932d4b3af812d85b3df27e6f33" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_NX_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NX_25519_AESGCM_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "6d8b9009df4ecc8a6fe20f070c9c4cb3d32fbdb5e7cdeab117284f134bac5a250e04067b5813a368df4f3cadafb1383dfd5ab75d39906e326d252edbe1c7b551",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088439001b4c268d11b6a164855a0256f6364413a028a16eec989e037e8b4d45517cffbe267a0123b7ebb4ebf15047b9682cab57ff9465d313ac72ad66cc8c5e52c304a5ae2c4b4e2b107a82a9cb6a3b4ce" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "0b31b958cd1c1d7e1b2d472fe434096491292e3ef25cb6980db346" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "2c78876993fd5cefb2cccf9340ed233b81a9d5dc1a5eb0cf5d07e4" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "372756557590d30cb5c0b281763aaedfa0e7cc7d8b51ed399f73bc95560ad94ff4" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "6639ead7252a0a27b6659ff524d733f9c115d221611c959acf8e113f23e407a6f10c6b55f2" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XN_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XN_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "0c3d06eaa97d2e6c44b8741f8edc16eb54dcb7a0f6e70cecc31be59e257d72fb",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088436b422eea287020fd7348a72268e53b142b68e939bb7eba9199e496ec747c5f" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "7c7697de28513f07700164253e67124cfd12341fac382712e78de74b8265d0b559321945ba11911aae3a8381c02c9e7b6b93d5cad28cded658c795358f298f4d3153d7756f5869f0045d45" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "acf40e744efb9b4ba076747fcadef9fab390755c4bfdfd4ec294a2" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "86e89c9f9ff0e39e0351df871462413de5530f4cb2f3088ce1fd57779ef26d7537" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "a61708868b53cb92254588dae33cb5525050884f76a07e9f5fae927dcbdcb79874774a8d77" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XK_25519_AESGCM_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XK_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "91864f1377092a7e279827302e2a7255f152e93dd284cf745b14b37bb3a0c084699a9359748084ad41298d97d6a0ec13bfdd56c8cb8b1f13750f08aab558d93e",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ad6293fa1173853daa7c1d9062bedb9c990a032eae2491f6175f437a9b4e0f2d" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437bfc7ebe6ef560d4b9697f28c86f9f1bc71f46bd2172bbc578e68a6cd1e51d" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "f0f0473709ee82b8bc32f256c4db39efffe74331e3eba24801795e9101ef3761e4d4e34e17104ef9fb3c78e984bb2ad995eed94b10b72fc23944b9c044136af24bf65cd8706c0bfe345e39" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "d3b1fb197c89dd57f2ad4e3aad1700b5d175ff554009c2b1cdbb25" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "c24dfea06769cc94d3eb5ca9867bc28d905e6dc9ee48aa989a657566ef524066f6" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "ef0a20ffe6430b540290012635741659bb85de0b79617a4f21ee708a74b6d6221c791d6429" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_KN_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KN_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "4a365f6ac8bd29c6ba9ba26f7ed5b07268699463d6440ed6978495ab4d5da2dcac95369ca3aa7e14ed91b492fa67a733cf76475fd6f58b8e9c6387dd0b00f2a9",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884327c58a2b5f5fe8d5db489178ababfe2ce8dc7917f5f879339ca03bf465de91" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "83c2ebea1b6348c5af73a873594613a83eddbe60099b6f1e8a492c" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "f153153544aa810a6b09ac8ad2036d79d8b14fc5cb7c32fa327de0" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "8f0f6277e311d6f1104877cedb1b45911f9ab6c7595df5fef0c3a7bf1e9256e007" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "b3d56adc299f4ac44affbfb9ca7970f66b52349c4cd7016d9a509184d13b6499cad6cfe5a6" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_KK_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KK_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "1362b8627a00907ce11e558aba8ce7cbca88e83f0e84ce7db5159b1c3e25ab59",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944266a5f53784aa3becb0f7485c2759c328937867a4cbaafef07422b0725e098be" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843008aeea5d76d6abcbab87a18502c8a8352d9933ac11e2a7d228038d721e31e" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "5f92113edf78c3e56e6d67201f5f9e0c8f2930c3e1ffb64ede0358" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "30ebbd9cdcef7f40d99c8cd11e880dac28f5c9e5032c1059b3b56a" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "b011620dc31f88abd1788db50912952fe45da56e9d0907ab2cbce5f609b58b1cf2" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "a0661971e9047b28a815c7b1f62fefb471e4d34bc2a5b48149e7f80c3772b8e4aae8b44baa" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_KX_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KX_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "9484b529a49746dd5a79e8d83c559472e47b036fa2263dc749c8c20f38369214f706649535d18f960aeac366cd61d403527ba24b04af18f13c9b43a9bd5d6e76",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843e147f7de56b505f9e2170c13779c3bee7a0fd9509c86668c6949bfcc82071ac9b423cfd3b920e6756e861fb8fa8c5469c0ac5237ad77f0bc196574f2a994e2f208fa358bec0de07a402de45ab6cb39" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "0c77a72d328678064bcc38969d2d54d6fa06e4a6a13e91651e4ffd" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "bdcbff8836325d7fadb52dda98266fe48e38a839fc5bb0f887fd7a" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "0868fb7909d6e6e98a71c961a9cbdfd2a34f87fbdcddab2e52066a79dbdc1ac8b7" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "f680c7586f7c22df7df4e8ea98e8f66d644187f17838b9c2dedc0980afbd1b7621dea2915f" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_IN_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IN_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "7bcab21e118355452f104373e6e92d151122c23688ca5ce9fd24f7f6fe0f8190",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79446bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a4c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088430dc5a5f812c94a493da4e62c41bfe89f3aa7e414897f44f3447fbdbdc71173" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "7071f1dc6fe0626f2aa7b140d56210d84b8e6711a47dbf697df53e" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "8ddcb0772ff0fb9ff7ea63492353e55287191bcd1b2168112166f8" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "66acc4b051c29df252767165a0b60d18bf869892233c5c48c9b530c7c689c999c3" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "0e5bf2f00aa7d9ed4c3d59383e9aa776c509dacf0381337517cac4214cbda533ac1b686cd3" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_IK_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IK_25519_AESGCM_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "6eb7af04466fb3a1561f53ee65dc261ff26e01417fc1a2066ac0e8d4060775d6a76d002f3d769446ebba4d7fa2347e6692515f9b6bc8601067c53ae4b9615af0",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79441edc6a898ac79b09a5e21a391d717cc9fe6207726ca03a1ec47e7efa6ae61cba2c392f2f30d00850077641ed02d38c0f11bed6a3a668b33ecd3f324773f791921f8ee5b0d422bd6831686aef505dcd88" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c9993ca1fc214af8c6a4e228b2b5d66106b2bbc5e4537cc17655e44ace079a" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "c9f752880da6468eb9bf272293d8d3d1bf88130372e4d26f12b921" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "9bec50cd609e30cbc702417247b3854fbed537decc2b2366bf343a" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "c27c79d9d975652bdf091c566ccdf385d2f6f8ddffecfcafd80d9dad70b7f6ca5f" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "12f01efb31171bdfd3263e601784d51d51872897e169ac8a382388de223103f3f6c211186b" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_IX_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IX_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "ad6fc3376e3eb7d2f956eee0b3b1cec766929e6a182d59e3a3ab86a345ed9f01",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79446bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a4c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088433ddc33505b3b2e6a4bcfb3841b666cc8bd8516a3cc74476a7e88673b78fbaef981b0d21ae6399d3838d2a6de8e41b25a23e5b7745586e66b461ac62551e192319ba94d524947bf8f16b0a8df1fc40c" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "77e9207232a196a22f1860e7b2df44ce1af1659c4626b3473043db" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "cf23b9a63f1b5a1ad22d69040315699cecb9f3efe6d060dba5d643" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "4c47b3213ee998bfffb657ab25f3bc6765bd8e909640fa6db3797eb3bf458ea5f0" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "cf4f81e0dd05abddfe8a3870d774445312fe343dfdd37c2e09cbbe75eefa22386e8b7e37bf" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "b98d52b12437f34cfec8312fe038c869b5c4882dfe45fb064e746d88783e56a3773ee191e726776467ec3b309f0093f7e712a87062c625e6c8d766bb172cea42",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d7c6169611117c6e843085d5ec1af406d58f75d17052f76fc87b7e624027b002be220520a7766451ec44fa8388d120354c0f8c8b8a83eb281d131cd231a5f3cc6a809c5dffb06cb8d792415336b4c0" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "438696ce0ba3e21424cad39c48b89839fc102c64e3f3e81b6431c0c915d7983d0d7d87e611485ef5bf005c25a052289c949d3e1dd51b536bfda2eb3d14988f9c3291a1ac64b7b4cba0a019" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "56430f48030039cfd44539edb61a3b87e1cd461a765cb539c3f4b6" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "0709391497714d94a8f62959fe15153996001daadbc1dec326a03ba8ff416b47f5" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "3d5f431ceee58c3ff1bdcdf874aaca9f564b743286a995ed03dffa8b65f33ac45c8c4b196d" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "6c4c56cf71612f72d05ceb96c0155e6f4ea54a26b504c93de632a2db4a49d200",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "d5e83adfaac5dc324a68f1862df54549e56d209fba707205f328b2" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "cb1ce80960382c6d5d5e740ffb724d1432f0310b200fb6f8424120f506092744baa415e155" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "8cf47d7b3cb5804c0109d48e8bcdbee2cbb65687d8ea2c92994ca361fb86151ad93627b98936cbb32de56e8abb21def3925011ac3e35db9cbeea73ab9a4392c2",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088430505b6745ce64a5f33f0e8e3b83f11ce8802bca507f4f2d8b564dbe277e1966116e132faa2dfd70b8b077b9f94b913df5056ae1319469b824a98d54bbaa82c325595587064f978c4b6d104f7596e6f" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "99579e1c1ee15e422a57ddd6b16d37087b17558e8369c18991b4b2ca3a824abf904cdcf5458b5431a75af034ca9e9b982de039eaaf156775e2d580cd4e5ebae89c3f8cb2594b556d8a8169" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "fc56eea290b3f3a21aac0c70cd5787b5ee99be37d2f4d751329b55" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "bb31c9da10d5639a4cdb88a12f5c61de41bbc7df09bf75d94f8184fe4157f5c68f" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "f6199cadb152fb27f82be0a0891ec76a33598ae92a46cab2fb5a8ed5bf48b7f267f8370af7" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "1b7aefb1125762aa21a252890d00af54519638b76437444538f9a52f21e2e0dc",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843757117acceb05bd7a45733bc22015c97a9d0cbaf41b80446d5988ff5127235d76b79eade70f473d6a4ef521fdcbeda5340d01e028ba793fc059f2724a83af05f12dda0448a7621a926b379a92477fd" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "c90f1cf77eba4e50edb038991565e36c9758943a989229b6051244dc4fbecb6946744b401af2ee1a5881b65fbb87fd07cb6a328ececc9ce6ce84c399dc332d4fd521fa4bb7f467ce909395" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "bc3fa77f6aca3e8466d7dc6bea10013e88a6a29add5132b461806c" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "250b01074cdfe0df2ecf8ccbf1737b15a2ddb5b52fd9a396604e9c793cee3b3bb9" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "449d4d433b3cdc3d02bf6fc881774b9df54366ebcffb9689bb13f14709822cd7ef42bcdb4d" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_AESGCM_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "39f00604ced1d119476899b3cde9b7c970ef862897396f31d5df4340f2d65c58816a3e58a26f18f3d686e4c1d451129790977e56d857a86ce4b9db635b535334",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843fd25f21a1797f62ac8960e3b8b37ba21dfd9b202859ad8f0011a179a0054b50205997c6746578d5bd7e8a2a1a9fa068b77f36ca8b1417ec18ad342d9734eb94eb89915ce5e9768358d5e29d7c624da" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "5daf793909ca9cd970345c1bcd7d1612278fa941d8f62761bbbe278b7a3130c6c523872960931080fd3472c0499c214f45f03bb3389cc0a181176289251c30d67f5b7a59a5920f7d1b8aed" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "11a6e4405bf638c751b57d0714c7b5138ab09e939c345d05a7fa6b" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "f2b926f127ba4ba6b40dfbc86101b20bb120f8d59a5babd665824d9dee31571af4" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "3e4b185189bb0bf4b535431344ee0726726f8632ba59b78a6b0cecffdf00b7dfe28320dc05" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "90beb3518585efdb9c4d038507792f57d99e1ec020871cc5ee8fb8ec015a2166",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843634564bd977239d69da02ca48e74df0b51163816ee3a23b2b5c18f070438f510ddb0d8029e11bff2822f24d428d360fb854e385a4bd05b23ffd951e20662611b4351c0d3a6554bb15c8eb19a36347d" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "0bdb0a4fbb0c13bbc9974900c401a9e84078cf813ef0159ceea5eca94fca40f43b5093c7f6afb2f44990cb43dd8832959deab76fbc9c70756b3efc216b345d8d734e16624e2d9b8b28c1a2" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "bda60d063b3fdd955d4d8eb1d1d0f2c7f446d29c95f303724a9d99" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "18bcd3467fe240f01369d9738b2ab0aa8744ec9787e5838019833e04095bd5e964" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "d150aa092584136a9ddd3ee7573ab9e2d39ee6d817306fdcaffd4f4af41bedc2f767530688" },
+    ],
+    })?
+}
+
+test "vectors cacophony: Noise_XX_25519_AESGCM_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XX_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: [],
+        resp_psks_hex: [],
+        handshake_hash_hex: "93bc73059d78d6409b76bc43e76ec5b3a6a3612d5a94c1c8f81308d06a8a049511f717a87d4d8b4abe0f12ac73d7a9047d0d4fcac80456fbff1349655c454046",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843cf031a86733a890297fda30d4b471d0ceeff97124c67a7b656356862398ad52e08b423271d80894ace0fc531c39492823f2cc8f5ebe97a7feffaae500aef491ef9815e8e024ac906b3678983549ec8" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "ee1c5e4fe3060d7014884f9328573c4f2e3c5593c3ef574b418e8bb397792a77db4cc497ce5db0c79d29afbbb78a3059d289413105384ef2738071c015c39467f6e9b61eb3e2f1db47d5f6" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "7ab9b6ee246550448f838ec94ab1c3cb93e7d475dc8aa7434e6462" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "3d741aa91dff33adf4758746ddbf2b6afef8b64768b1d589e6bd999f7e7c7e4287" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "6645a432705ba19de0dedaf6c9f2c4ecfa2447d48eac868bffd3ae8d899d6656a0a00c5699" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_Npsk0_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_Npsk0_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "ee775949deda7ae61c3bd3b400b71eb303cf74c532321d5931c565c58de24f09",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ecdeee2b0f760b7dabd274df50ce1eec70bf1c286eb266cd7b2851ee15836c25" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "6bfddfc16fbc4d500c71ef3370c9a7eb91ae85266e6f7610483aac6b1d5cc6" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "c38ca516544a96ac13da6526648a39434fb81f4ae3494c963a5a76" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "d13bb93b4f84de0f598f083d2ffe0438becbbf71a45507e1e1d7f1" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "9f52a1fe9e403fb1658deaa400ea1901f9025b940f59b498706e91e277fb0b3401" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "2f6ff9f3d7b7664fe41736fae81eb191ed66d7f8fe7cde3bf1e5d189581218a8d56ff47f67" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_Kpsk0_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_Kpsk0_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "95d30fd53bba4bf7002bd4a57ba6bfea711a279cf5086f5b8a2e16d28d8c37a76727989a76ed20b9098ce47ab1c1fa64c9ea957c0e81aa4fb093cbce9934f1b2",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79440bfbf783810d709b60b9c234764006d2bc185d05339b48cdf194c3daa9aa1004" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "abef546dccc034e183c56e89186b98eeb35d4ed5b929054e8dd9c2f223d5a5" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "26504e46024b0a3cfb1acb56db52262bf417d91f92efdcb6657472" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "5351026273b51d381c827e8441b6013d79b9c0676f938c76b1866d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "fba136ba49f6d9403369101578336a15f64d5bc44b6b3c3d9b2773c6807581c5eb" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "906acb3b8d43109e2cede53b2ad4fecf0c09cedc34858f72398165c212dd004a3d4aecd2da" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_Xpsk1_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_Xpsk1_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "12d1bf6e1327e20398d92727a16965e0769a5b0ddf58d77bfd219cfc68f57d5a",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794479be957c06c64483c69607f17a61f440528418499b7f686adfb8091fb03643ac32b5823d51c15e00d9355d5623c817a552a0bb264052946463c288d45d9ede7c6ea227faafbb5f1dd11166d6ad3f7cc5" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "cfbc17a5950121da51b421b0f95dbaa4745e70477be8da8871edd89049f998" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "a6a910d1067d991c63e8520bf327fa1f530a74fb47c58b8e3ff2a9" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "b7cf2eb3291ef4b09514aa0f67ffc8b31cb1b2a323631bab0506c8" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "70ed51f6d218aa0d44a229ea4a6961d154f92868f832cb2471287e8af49460de90" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "2abf8cc72678e7c569817896cfddca8247274a794be86ac4e9b0a754f9332cf8ed784da75a" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "ed5e9692d0ab507b6c2beec3f584fd5b127817a9d20b26cd50aa72c507260fa31aa7d88dd3723316338af37ce0b4cfb2923aeb848bbf2b934911306f01ffc963",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ed63df2f5a12aee1185ee9c50305f2ecf12421dcb53c047a63b784cf7c54a105" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088430e0fe7d5c0c9b92f7478716c8852f1b4f389edb75e3ebe546fafafd5b6f0f7" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "0fe04b26dcfbb69f8a6a94c61f1a26ef88769218d32f5d17c068a6" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "2239e0c540c01f09eb1f4cc5258fd5acfefff18a5a3773f21b7bfe" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "f216cb03d30fb8af1e561fe02a07552d09b416e27a75e62c77d193718b0bdaae9f" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "6e8baf98b944184dd7dc5ef14d8108cbeca626de118a5460f3308e294d61e17238bce29bd9" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_NNpsk2_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NNpsk2_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "dcc300b6aeb3a6876515bb0544fd994f1427bbe1b584ecf9b1e287dcb5051734",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944549b0edeb71a151500be4f4aed135263975b279d5fe21ece264f1ec3adc09285" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884314c03d6656fd93f69704a6afdacfe06a8dde564c658120536e28d2d345bcef" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "cb3f90eca42daa742e587a4b15d925bbe034272897e2854c38a22e" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "34a9d00e66c653b36c0e4f095a7c52d8759673e17dd26054722900" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "7ea762eb5a4bd9c06005e720c01c2405e2fc01539be29847b6e3ec3c575f0e46e7" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "3e42cde21b6a9517beefa279a9672f32ca63f7560f6e0c4a4e62ea75b993b473dccefc228e" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_NKpsk0_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NKpsk0_25519_AESGCM_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "13da74d0a476fbcc6150b66f395271f2a8daff607013860efee1666b454ccef15c559a7ea8a93953934e658de5ef8fb5dde8f4770f346e145a11da6dbf8a862c",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794413afa07808ed05b50fbe67c811b624a72feedfd114c31f6da3346de945165d9d" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843cacff6de170010989cd2470dcf46df91458891cb8c8d8eafb7c8fc10a3f971" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "ad3be6d84d5f76d6cf66fb5a53176ae9bcfabf0bd86a2a23f858ef" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "faa0a7586c61b7dada7ee40750cfb9bb9b2b40d2e4ba3f1eb3299a" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "88a43499f79fece4f9243de72538b6ee4c19b1210c303ce90495967cab1dea0bb7" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "3650fdbf1b7e3a5c49bbbab89fceba58d6170e378bb26ff0d69ffa2c242d8370833ed87edf" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_NKpsk2_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NKpsk2_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "2024af7eb202589351d8edfd1d8a7206527f5882e876091563755b309f7789c3",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79445309e3843c1e3f12829998368cd8781d678645f3dd4ed183407c979cabb32d07" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088433fbc24081274dbda6780a467b71199257cd5518a68a47f0cc15c87241dcdc3" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "53a6df26c68faa7f327c446c236971b995bd3505554a024c54fb61" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "309ceee92acd6ee964677ae8fea66659a86279dd5ee3088944172a" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "f8f335dd602890f1ad20eb1771cee75eb9cb374051769e7a02e5aaf99e53a2391d" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "aa1801a783c8510e5e138bb2768c8450b23d5cb0bfb11f43bc720ce63462f1aa28631b1145" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_NXpsk2_25519_AESGCM_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NXpsk2_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "570a6e627bef7981b8f88113262372c129e96b23f6fc1658c408a8c71105a53689ec40f2235cd7ec22503daebacf80d15cf3263c2ca2ab316e3c9afe0364b75b",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944a80385761ce055893ec9e7fde75856a208751f07e1aa46c2f8e941b93aa733a7" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c13ac0e8009cd3461a1b3de5afcf60c335b73298e010b0afbffabd9c5d55c592bb647b41f59c890a118d130d6318ef8bac31e1c21897aedaf012d00dba57ad9762d889f7e634258335414b06709b7c" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "ed532ca8080d07f8ed188954604b19d68f3a4b5dd92cf7240e4f38" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "a882aef7b6ee2c521715b631124d7b8f9d9bdf0236f78d20cc5bfe" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "758c0c2a094f9a27d2efce34e2a51c3c15401409a3e5792a82b14c52e0215db24d" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "8c89342eff0a5b14ac05b46f9f4e9719d968de7b074608e1f0677060d6b5e907ae97cad17a" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_XNpsk3_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XNpsk3_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "8b20c9e687e3a40f8669457a82ed091cdd51c82fb7e8529e8fe905c073b67ca5",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f3ef7ece9904d3b488f58eda535e82720ab66c0999797c721aedca869c00482f" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432dbe66e7d7325bbe1c20944117bd997d72856275f8ee8a3b40e35231358626" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "157b2941579b738727f67a7c0990fc4d9527da6d0392b9be53e4aa4ae055f1c9e4357e153473874b445f6d9f4c2021a83128a85deb5e396779ef27bdf476bc7294660766ac17fb221eafd4" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "ef7bb1b7521fe1c8eefc0b024f3763a4683f70a1e8713891243545" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "437b82d61a9c8553ecf104d59b30c7f2c784f5ded7a30acf99c371e8ccaada0252" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "48462e582831f9f5e3cbace0820b1c67a69a8ee7ceaec553d756367ff631000ea2207bf8ba" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_XKpsk3_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XKpsk3_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "a311dff079549cf0e9d9c87eb26d0cd0fda3399caa61f7466ae724d4621f7fcdfc374622df50ea2aae5fc5baf77436daa209f56159b940d012e4661c4164af55",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79445a347deff022d42d4466b858a194fd00aea1604bd66903c53006ce73b9ec632a" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438d6ce813e4836bde7eb861968a44de8d9a54a39d3b3073f47f2bd9cbeb3502" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "bbed3cd72fd9a75a9867ce11b3b1a82d2d1a17096374cf64bf286d5099aa39d2bacceaf970f3e014cc484601ac11fddd99b50e111ff2b752088f976cf47ec2398b0dd7c012c95e97fc33e8" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "ac5b49c240ff0b3662c29777fa605e169a6dd56ce6114b9d70e56d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "cd2e693fbecde889d6e632dab25ab8d196219dd033998dc41e65b4147fc3081c9b" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "ea9b12dc68ff692eca791c858d44f179f56c60645f1ad80000873bb73149504e8d5e2fd8b5" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "fc0819f08aebc23de9a783653d8d7d6395b7d243d9deec12f5d6fe2f4c206673",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944325ea71699951ece20f284b6ad9604a029eb335bf84564c308b6ade90ae45078" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432645535233ffe1432564d66a85227b677ced6fc2730ae0998ff49aa1dc56b8186e31b16e416f5d9c03c71f6c34fd37ec013105020070a8b00c000ce7ed56629c119795f96463274bc05519d5c24dc1" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "adf16c5375ec4172576783fd59f2bfa5c7a320d0a13b759592e1a2ddf5524cce59ccbb92ff5d321fced3bdb2840596df562c0e68aad41b090abd285f6d300130072e06964a6ba494e58d47" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "dcdc045c8e9ec36c8ea4078552e5849f87cb9bdfbd2a4eee3baaf6" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "4d11ed1f242e199dbcbc9773495834a95e8a6109e2b555aeb50780e69b152821e4" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "4d1e6873ffcc88490be6914928590f63253c2db434f1f206f083f89ca559a3e60a8dcc4f12" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_KNpsk0_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KNpsk0_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "1dedd8c0e336edb33335082073d4e9d28aa06ed764aa021d0620090517963a109d8d04d7e82ed0c90e87673009844b548197657ffcd1d57f72cd51fb2092ca0f",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944db21060ad3986caf54a4fb896308306157b99721bf5307e644d329f6e598a9b2" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d6d0d7a742633dbb30cb2dcd123b50e3873285f226a624a82530da861bdf3d" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "47790980081f0764181c0b0eebd48980a2f24e487e284cb17cc408" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "e4d94ad581c685de5b98909639c74e711ba654ad088afbbf311bdd" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "c1e3e2680a86a5847be1147bd4ab4895491008eb3f18b8e73b7b91d6339759bd6a" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "f1cbd546a7a99ddcd349aa29d9d4c51297817485d7027a2d58323b69862d65767f1337c7ba" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_KNpsk2_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KNpsk2_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "43ad70ccf3ff0c9b720881fab3fadf7928ea57604033e5ffcb41465831d009bc",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794402ef411f5850429117c94b8c24454d4f0c414a41dd8fc2f45184d6b63ae6bae9" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c32071f1bdc2fbee5806429ef199550bbb0f70e7d7bd386b3aa5f9a82a996f" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "3267ca1d065b1d2875f04470e50e6a6f6181dfda71c4c1f57c4a67" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "574ed2c58e085cfac3ab0e43e12d47b5f6b1a8c6bdb160ed8a7833" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "d90a59948cedd999271b1472a85b6d4263cf3a869e97271ce9175d5de62cb2c282" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "72dc6939f74c4fc41c90693a545cb939fffb86ed83b1034f34ef92ec4ec62a32d50a1888be" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_KKpsk0_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KKpsk0_25519_AESGCM_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "b958c27422234da0bbb546d728dcbeb9b28a76673d87dd23ea171909df7c726ae8346bad043d45fe7b15c1e9691808faff7f85764468edb4bc937593a19b16e0",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f40b7910ad46f609233709df508795902c2f0c0775e21ca201adc973ff1b799f" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d5c5a38c6756104cc7a86318c4582c26223d5b32b56234cb3706158bfc9bba" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "7913b0a308979a0edd2b909236b8a2ce47776ebf3e28359ef50f48" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "c7f5351395e6ef19e0a57626ab09090a3a954e9377b596e49af5df" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "5df57a957d160a0c9e34613b5a071626f523b55abafcd3e34b906fda9107227003" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "d681fba3451357d1b89bf2165754d45f0d14867b00e3179db41efb6484c23a0b3d208d2c4f" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_KKpsk2_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KKpsk2_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "228f86462b0fc4e03e03b34fe34861d84bb8cba75cd79bc769b93b4eeb2fdb2a",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79442c8542e37831a939c0b7b39bcda31be642b0a95814d34b9d74e00d4f4de5c3dd" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884386742164a118c18650e25e7766cd4bacdb1b514b27a855b2900b2e31ce39b3" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "9da072f565d78cf028d229c5e54fd32d0c5723078bcfe45b539e3d" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "9d1ab4b0b33334d875604d8af8b1be75c4c0690d0dceb49a1f720d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "665c5a8812a992f6f2ebad81ae0551ed5b10a3294a13c2ed509842e62573f9c59c" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "60bdd6499ff7d4cda6572d444dd6d098b7ba78463c4a1474103da5ad8888cffd962b1a21ea" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_KXpsk2_25519_AESGCM_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KXpsk2_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "6bc3822a2aa7f4e6981d6538692b3cdf3e6df9eea6ed269eb41d93c22757b75a",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "2b6b1100d5c6a301fb9deab10e87512617a7f5c5d1c5421b58235ef37003f93c37f54d0808b32721bb929db49fae42ac77f7b8ae1d363c9087ea33857be919df",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944edbf4323cc7fbfec8f9157780bf70674a17e4397bad27b28589a9877f2d094fb" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884354c17b2f7057ec03524dd373a0cdcd5dad09c97e61ac4f332b146030eacc43678d9f6d0a6c804c1c0299e843044dc81b78864a2a109171c600fd61019a299850e92b33dfcb19b138fe4a65430917c8" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "8308481ae8006390bc945d4b30b1318dbc3777cd8d4dce74c2f46b" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "03715f50796738d3611d84e758d70960dbfce9836e9f3d506543d1" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "1d7a48483a9917df6fb5269f88915e0358cea0ac6ba8edfd78bc5255b17d58689e" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "031e069204c73283f2d29d35e9d635b65ac21dbfb7d067f678eaa7f3ebb799bc73221db1d1" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_INpsk1_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_INpsk1_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "3e6f686946e3e18fc73bc6e5d197f5469ba3f005f98560e4e2db47db0904c2dd",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79446590b747c056aaaa62c9a33471c4621140969970de6d12623e368b83c46b6a47f5916c60db9e8cac9b70324f451f83c00f6fce333e6e1796eb29a52e8ab36bd28f447ff8c5fef310e52ba71f06d39c13" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432eec666b40bbe0b08985ef2df8732679689f6a7b7417b812f667f075f563d3" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "31dfaf2af80d455f727bce8b70a39131d29a3a78f9af11578b9385" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "143e8d7e34d51cd1ef424b42a07a7f0f32130b0641899b64f49a14" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "2a7d57c77ef7bc449723fd8e23f318ed534236681ae2d13a0be6ea64a03384684e" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "677457b73b55b8ce061a7bf2b59411178fe1a2b9f5a345fd9771c0d163f047539d42854f75" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_INpsk2_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_INpsk2_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "633b8e5b3551729739d53acaedd43b29a55ab9434829841d1cf8df6c191911f778275b5b72e490ac682d92a779ab800ddd4505a1c8eac1d284f1f942a9bb1351",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794412aa1d3034d9d0e9f4780ba0ebb35197bbf332208678f56f5c133d970ce0f995ab9c765e80917c17bf395c30b88f02ffa52cb1b23eed439ca7dbb8e065d06cb40002544576f6ec230848c333af2c5d07" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d57e74bcf85346210f511185a4c0af62f0ce9e6260d95468ca257996dd9891" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "0c64c38d2f200082a96f177faf2bc91c33711e8216f943070d54fa" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "f418c0d4ff5230f9da7d97a681c046715cf53b039b1625cd1d803d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "4483609758eb5994b7bf92d6bdde3279d922588c83d03f719a74e1d0e9cd4d99c0" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "3092e42d4399fcd2eaf3bc6facb0211468a84f90402a7015d3c1c379b3fba24eedfaffaa30" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "a02debd3baac76b19863f7d1175927193fcee661e9f7ae87b6d086cb4926c783",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794498e192a0a94102bd8fa1a182979c012f4fa2558d899e2e58d4d4aba041a56b35297560de33bf7fe93f8e567791039539f59e76a00721ea7c1095fbccf10a13df79f3b5605bfb0617c309698737c73429" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088434523a21bc9f1ce57af3dc28365e1e33c25f577fc4aa2149d5d6a2ab0911beb" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "dc15d1ceff592ff648bba38f9bc63c0049600307fba700ba2a0b2b" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "85f1e8c573c0d9fd188080532a0ad1a6d457974c91f2ff0f21ecaf" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "11d83f8ff550ef18c1314540ade9c7b9e5fb5245889221856ea55b0b8e64bdf1bc" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "b7b3a985fe737290fb597224ccad3f9ad3caa3d396bf201233891db26172d267f4298d47c2" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_IKpsk2_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "ed837c9084f2f0333a7ec60b9bcacd9921394858de8ced118b5966d1147ba390084dab42326c565a309c29317a6079be30aa1d790d25a517b43287426cb1d36a",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944b6fe0240b839afac809de1630eaf99d8f9b941394f0512c0554633bbb021d15176135c0a20e7fdb9a9ed066f22f054b47625b1d5061cb27d6a17f053273db7c25216a5addc506ee321bc0618feb5849d" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438f627e69fc120006f746b9d420bf4056cf8481ab32d9e904ffaeeaa56a5290" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "07fc0034398a5f1010322be193d62f94bebf2948a20b3e15d681fe" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "2ea5400f5b8a16971c8b67bde75aeb7987d454b1c0beeb2566932d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "96eef918ef51639fc0e156da1823c4f71b33fac5af983f5da9384f7da20d86ed91" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "f02766a56496e1fbf32e05274baebf6d693c8f3e4c6e0dc7ebdc5ac170f15dae433b92f469" },
+    ],
+    })?
+}
+
+test "vectors cacophony psk: Noise_IXpsk2_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IXpsk2_25519_AESGCM_SHA256",
+        init_prologue_hex: "4a6f686e2047616c74",
+        resp_prologue_hex: "4a6f686e2047616c74",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        resp_psks_hex: ["54686973206973206d7920417573747269616e20706572737065637469766521"],
+        handshake_hash_hex: "08828c700999da6ff082b66b995d22c7abd22eb9d5accc9b317825821c3b66c4",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79442387cee0a3690d4c61c1a4b4b2bb6baccfa74d7a4b584fbcbd817aef4e531b81910d4ed1cfea1043f7c656c83c2f8d170f18760994e3ab79468d43afcd7b875e13e009098ba9ebec3c5e9cb4c71923ae" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843ff6058fa17ffbc87ea4f15ba2a7f548e38971e34132a95e18d4b0bbd72afb3eff04691c7d022588086e2201b080faf5cfa7bb3d8685f87b91f88479775e168c3e3e0b7ee709f33f014eafae8337157" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "faa25ad4f84dcc3ed56a274fa29b83502831ec34a291b80916b9d3" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "620fcdd4e894d4aaf966e2b4f91d333e782502a16845e34d16dfef" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "9facb2e74dc34a965e951b53bbf94027243399937cd5fdf5db47cc3e650246f0d1" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "b94b20a27b5e4d8f577268727cc5d376d324bbb17af8a3bf5d43f355c6acff4fc20389fa18" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_NNpsk0+psk2_25519_ChaChaPoly_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NNpsk0+psk2_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "",
+        init_ephemeral_hex: "24ad913c4fdeae0cdd7a44f70d0dc625b22f29e15ed8dca775d981012a3491ff",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "c53a56ddfd32229f424a732a427f22ad1bf37e6878db43a12283f60a101a79fa",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["198fd1f065a2189e08601b528466c8cf8aec05a4816a8a61fec565d8c12ecf04", "a1a156e77447faccbe3822d80cd53d3941299f7f717c4c7e6fbc06927ee17224"],
+        resp_psks_hex: ["198fd1f065a2189e08601b528466c8cf8aec05a4816a8a61fec565d8c12ecf04", "a1a156e77447faccbe3822d80cd53d3941299f7f717c4c7e6fbc06927ee17224"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "abb6b87769fa6f5731060e734f0fc34f032cc7db99265abdcfd660493a4a53d4", ciphertext_hex: "f6dd88576fa3bb6f3c3522e8f7539747529609442bd22e1ce06c6ad05cb56d3e3e5965d4d3ee60223c34873cae9e8c4b3462a780911c3d0567608419a9ecc7f433ed9f4f3b222fe954d6dd2abac6e30c" },
+        VectorMsg { payload_hex: "3b91c761cea263d20482ffc06639b7a87f87c0bb0926b9c6d47d45a10c8de9eb", ciphertext_hex: "83b28e814d65fb36070122d93621372b1216e8e628b001b6022c0bd4e8d88f0cbb8ef0a31f97d5eb579d067b717a2e75df1aae73e87d6e7c3f7721ba7fc3fc2e47a7ad6770db3cc83997ef9a9e8dddc7" },
+        VectorMsg { payload_hex: "eb8fc205a11e2108150c2f4837fad0102ee4a586168a64f21f77c016c18a39d4", ciphertext_hex: "28d536188b139d907b7320893550964d2464617e36ff4061d95e7a16eaee93d22845c4e8e4530a86d828a9d40198db24" },
+        VectorMsg { payload_hex: "6465c036eff856efdde1e63cddc4657322fb2fdc50e41b5d8f16c5f80db36933", ciphertext_hex: "179a6f5ba91b457f8eb302c0c089d37d3d446aa7f1eb00b8f3bb178df4d652466d0ebec66909ba9f5d5bf19111525538" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_NXpsk0+psk1+psk2_25519_ChaChaPoly_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_NXpsk0+psk1+psk2_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "",
+        init_ephemeral_hex: "11d887a6fc9f36b23fb48540a4cb6b20608143c09a07d406cca175269f7c141a",
+        init_remote_static_hex: "",
+        resp_static_hex: "3c4e1bbee23c01cab8170adc80f791972199d073ba436a11d0ebc95c30f1a845",
+        resp_ephemeral_hex: "351e6f3b90a1f4849a4256536baa3ce1d8a3b148163245d5af263dde1bca73c1",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["08c7b2f37c96dec08e7737083ca3527f7dd0a3be52b6e776995897b8df4a1f41", "8bc15cf7ac6aba74d93ba0c80fd30630b6a4c68f3d7940679f0121bfe7a88b69", "1dc35f15fcbcbaf80db099faf369db36cfe552fc27bcae22003d1125be547d59"],
+        resp_psks_hex: ["08c7b2f37c96dec08e7737083ca3527f7dd0a3be52b6e776995897b8df4a1f41", "8bc15cf7ac6aba74d93ba0c80fd30630b6a4c68f3d7940679f0121bfe7a88b69", "1dc35f15fcbcbaf80db099faf369db36cfe552fc27bcae22003d1125be547d59"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "54cdf4f96e636ed2f9bd57a16fa4c8c1116f7543607e6e72e71cf08611cc9524", ciphertext_hex: "0dacf4f1aca32a127099a16adfffed5b1a0fcdd0c13a08fd9c75e364d137ad686b391c76f64e240c5ddcb04551778adaec8364fa1504933a37905f5ef9988a23bb713562a92d6722afe1d8ae8232b3ef" },
+        VectorMsg { payload_hex: "b6ec0ba02d270b2236d498d00e84505c2b7b2fdb86804ea4fca886b88808305c", ciphertext_hex: "2d28ddd86e423b99b35a7581674729753fd67e46a1183cc6d820379a0999fd30e19a1ba34629c01cf4a6c3ef4ba16a45213a851d3cf16320847765ce8162423d2a646bacef61c4617c3746e5495257dcca2c793add5e4478ca3ff387611feb5dd98b2ec69d2fc322f64cd3b813f669ef7983380d386e2eeb702418b617c520f5" },
+        VectorMsg { payload_hex: "0b4a7d8e0541887580eb5e488792721d3c063127357fbc4a54172571f027256c", ciphertext_hex: "719827bedff943ed744ca20491e656b0eaced1e626c76f9f461a216e22f9bd54999e69602df8538f167e7a9e2fd56a7e" },
+        VectorMsg { payload_hex: "63962e42b4b355ce84446e1d00f0cfc1351f4560ccf36cebdbd4f88037a18cce", ciphertext_hex: "3e585cc52b91e5d76b9e427042dd378d1db24556ba3926db009a621a58859ccb111f1ae43a56d48853e587863c020e37" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_XXpsk0+psk1+psk2+psk3_25519_ChaChaPoly_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XXpsk0+psk1+psk2+psk3_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "5b9e6003a943e512d988a982ec3f56efd73b64ce33cba7c871c056e3a4853242",
+        init_ephemeral_hex: "4382d9d2ab0dca5782bc8983dba7018da8002509369778a4a49cf2200054660d",
+        init_remote_static_hex: "",
+        resp_static_hex: "985febc45f3d3ce3de2b87740761eb4da0d30d7c371999cb42032002c66422fd",
+        resp_ephemeral_hex: "aeb514bef078f7bbe27cf91ff155864492c8046c980c431ddd6160fa5ee1867a",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["bca67fa96167f256b9f83497e4b1fbe681fab441768155339ef87245ef3bb271", "1b7fd7137561999e8f3ba26f5d2739dce0ad986e2f28f47b952187eacf731136", "4ffd7111dfca64f96047ee68c9d9c238387db5568f6aa888851120128adcb7bd", "801662c6c29481aad5589a059156666c2982c8bae0abbb1084a88432077e6daf"],
+        resp_psks_hex: ["bca67fa96167f256b9f83497e4b1fbe681fab441768155339ef87245ef3bb271", "1b7fd7137561999e8f3ba26f5d2739dce0ad986e2f28f47b952187eacf731136", "4ffd7111dfca64f96047ee68c9d9c238387db5568f6aa888851120128adcb7bd", "801662c6c29481aad5589a059156666c2982c8bae0abbb1084a88432077e6daf"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "4d3964d759c05459dbb393ee1a0fb03e1e75dd6236001569f8c93446692f5b1d", ciphertext_hex: "e53d91e46af1baae28916282d83d3be75d373173ab94ff36a339f2bd0ad121368cce0592cb1a8da11604d4a98ba198efef880d39e0279aacea7dc53db0be0fc59f2a705d90a7bb9015d5ca84869d1c52" },
+        VectorMsg { payload_hex: "f4027a3e41fa8c35fe0096877498e01b445586621f152f1b000b75ccbb5817b6", ciphertext_hex: "2a3b5b192b2f059f67a2f64f436e8a96922f834f6488bd3900d97ae3b483792b9ecde82ae01bf5524fa5bbdae010ef834204796521314e06791b1af63671a71942e15ab6ec5af436936bdbc5931fd62444916dc2b117753983a085f936f0267a72d302cb69da7c801bf94712978d4c47159174e8cf03fb845ca4904d4299245b" },
+        VectorMsg { payload_hex: "0b4a53e5946ca6b1226978ea1e7411fa96648e9a25a9f3ad45bdebe28f203b0b", ciphertext_hex: "7078a558561a238d8f22cea122c911286c748489825b99683ec28555165897338902a6ad54c94d291f930409ac5637a59d16208f8bf93445bf6703b5b7a2f878fb53636c7fcb44eca4e1ea95b2fa24b7244cfadcf7ebccc838d02777a6df2d00" },
+        VectorMsg { payload_hex: "ddb3e39d1a765314048a9bbadcede880f1ec8000da694bd0e1b2d123b0232137", ciphertext_hex: "456a8af12616d2009de23e301a05cb2e8dae4a8187fbc88d31b1172acedf07464c916be04af08ff021aab3f8a1aeca7e" },
+        VectorMsg { payload_hex: "0b2ba0fa8f56b5a744345ad105d419b282f79727aa77c07b64a501ec377f89b9", ciphertext_hex: "1b5cc553191019cedf389183048ea3ea397d4d08d54f0ee3f5059fc0726a955a0ffd7c0763e77fb416d0c366ab668579" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_IKpsk0+psk2_25519_ChaChaPoly_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IKpsk0+psk2_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "ff27ac1aec05868fea06caf01106614cda60dfd5e1c20fcea4d17070bd292a01",
+        init_ephemeral_hex: "04a38f050f9387700a8bc1bb8bfd3f0474249f6e0e6b147f66e300d86e171e2b",
+        init_remote_static_hex: "a9c51644c9feadbcf2eef9a90dcb5938cd33cb573ef15e55c2f22dfadbd31237",
+        resp_static_hex: "8515b0104308e17b91906863a466209e891cf1b14bac54f10daa5ea16d093a43",
+        resp_ephemeral_hex: "b3bc051d76f53f500f5e4f0f2f755a1edda0f996c11951fc07b7e49a0543461c",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["483f5d494cab281d2a469e7a6143f81fb5cfc08a1c80034485aad2abef94e43a", "63fd92d97d9087c87ca6e3818aec6da7044903634debe63c1b98752ccba54b85"],
+        resp_psks_hex: ["483f5d494cab281d2a469e7a6143f81fb5cfc08a1c80034485aad2abef94e43a", "63fd92d97d9087c87ca6e3818aec6da7044903634debe63c1b98752ccba54b85"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "435503fee4f6e37d525ad061c71ecdd32e1e657fab517ea660ac06013fde1f0c", ciphertext_hex: "3b9d1b1be770c0609294ba533da7923bb631aa69eff4b3c225d152acce641d4cdd50076358d28238109cfbcee440c847030d7c4f845a503a503d933fc0ba030f674d09ed7b76710fd352ed866421b39afc958ee4a57f2a4037b02ddf486205f29535f465ce86915a14aca28c97dd8f681df727c50f0e4bc1c42b1b68a2944079" },
+        VectorMsg { payload_hex: "92c477351924865f01f5cee44f436c5bff4d8d46cf4b299db6de5bd3580e716e", ciphertext_hex: "fef355ca210e38efe1f829793f964de873a0526c796fda50e2c4ca825c68b30dce7c8a2a2d9edeef9ce37bf25b16d9dcfa66ed3c7b70632c1cf12b83d4e702d797e7d5832844f6a08d817f820653d717" },
+        VectorMsg { payload_hex: "bf971593515619939e8f7f2c4e55aac2221c17a0bf813f9cc8cffd1f8eefec4d", ciphertext_hex: "57bba8e1ad4bd04b467a3c144aa597b68840273fee7e471cfad90145567ae49edae174aeedae192ad34b037791adb3a5" },
+        VectorMsg { payload_hex: "5475b1b0b42583fc96f328a1d95e1f55a763940721e406ee4560f41e75b53873", ciphertext_hex: "f0b8754b162ad2c30362b5e4e2234acab5648362b2cf0aaf81b03b3a6ece144acf9076317b0d4873e6751ad5abdeb0b5" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_XKpsk0+psk3_25519_AESGCM_SHA256" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_XKpsk0+psk3_25519_AESGCM_SHA256",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "233941e1d250b58b48e6c8b0deae4c2627c0e60b41b776ff4584f4ce591c30b3",
+        init_ephemeral_hex: "6b28ac6054d7baebb0b918ff1ceae227519450c28a6bd5d4784c22adca2920d8",
+        init_remote_static_hex: "0c4a5586c12ddb840ae5cc18b51b903b0575c72f3a839332529988423292915f",
+        resp_static_hex: "64ee61c842da1eeea88a932a7d14f596b5af1fb05b51eded78ede63a2db37102",
+        resp_ephemeral_hex: "f04a04bf5c9b734ec214ba08315d21312a46ae8c219cb2a75f60616f64de7c61",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["b32b0b7274d559fcb52e65e4ca92e422feda875ff92f073348417481cb0704cf", "e79bc3bb1cbdb528261e43b01f7c44e2ece6cec29a160cc9e9768a0dc26d94c8"],
+        resp_psks_hex: ["b32b0b7274d559fcb52e65e4ca92e422feda875ff92f073348417481cb0704cf", "e79bc3bb1cbdb528261e43b01f7c44e2ece6cec29a160cc9e9768a0dc26d94c8"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "a9946fd7c448c4c4717c503b0f178e1b355d7cbde5a8918343413dffa4ab06a4", ciphertext_hex: "7f285332d027da896064fd72fa47ff29020652230ed6944bdb5d41742bf8c2042132c59beb3799afa3b466d63398ad8efac99003269fc13ee6e62411aeb8eb4c3b72a264b72fb9ee4a1aa0ff42eabb7c" },
+        VectorMsg { payload_hex: "606959c0c3cc19156faa43a4ce6b9ed5dc4fa43afc072165d1ce6da722f97007", ciphertext_hex: "f0fb16d41ccd1fc3858a175537bae50779fd7c8093b231c455c381361e87fe7a75a958c7e0423c9d85bcc2f7aa88ce3aea2efe625e6a463a08ac7d829cb765442a4feb472240cb099a1f4e2bd652ddfb" },
+        VectorMsg { payload_hex: "da0296b0b0342f523dedbed43c05913dcab316028febbb4e7cc4b46bd8e6c55c", ciphertext_hex: "64406b1c5c99de269bf5ba0ba1ccd619e39c9d862adbd3394f6de19e546f97776c25ff5e147f71ff270643e5cdad09c9eaedb34902e6ff380895c5d03bd25ee891f02a55c48f770532eb51d11db47c7f072c276ce0b06444da7f2b8260e8ef0f" },
+        VectorMsg { payload_hex: "ed6015be962c74e6ceba6dd1f8df4a69e93a7539dfb0f9030102cd20b040fafa", ciphertext_hex: "b032ccdbca72447f635471728bc05220fe34a6122f6036c3c69e2638f0c8030c7e5a7356c49add1dd3323b7d0198f343" },
+        VectorMsg { payload_hex: "e0de766c5dd3000e7e7b072fc6e4df2b2143ea2e793c47ac67f7d19e6ea2c033", ciphertext_hex: "81d67ef38beb749695e7fdb565923c1ebc5ecb3cee5e1987df380adfe1cd3edbfd8652b404fb4e3629324e6611987fbf" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_IXpsk0+psk2_25519_AESGCM_SHA512" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_IXpsk0+psk2_25519_AESGCM_SHA512",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "ec6d576ac263e0a8e3d93bdf75a1b8d0cb664c144c8debe9dc6fd52f6a40408e",
+        init_ephemeral_hex: "9810182d9a301c84b25d83d1bb49fbb638914c52c601fe4a161fee61b44005b2",
+        init_remote_static_hex: "",
+        resp_static_hex: "9c5407cc73a8e63a4f11353fd4faca5f7d82454caca5523ceac460507591af1b",
+        resp_ephemeral_hex: "f8ca8c9691b74b8b46b4bf257a28ecea3b38654a9fc72cfc40240317e62dc07b",
+        resp_remote_static_hex: "",
+        init_psks_hex: ["abcd463712c6445b0907bb48fcd3d21d12de5435555474d32a4b3f3952d6d6eb", "80a87de865f5032ab69991cec3228e89e4a888f5300649458e9537f921f3a443"],
+        resp_psks_hex: ["abcd463712c6445b0907bb48fcd3d21d12de5435555474d32a4b3f3952d6d6eb", "80a87de865f5032ab69991cec3228e89e4a888f5300649458e9537f921f3a443"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "b1d9ef085eac1ddc58490f2b6c147565ab6b4f3a55dd76947f58d8a24aaa9085", ciphertext_hex: "af0752d6e36161bde67d0e86a77b22ed643a5d89d10015adf8609fd7f20f563b4c76e8e957e6eacc68c7c40dba16ea5a22c24f45761cd6e28df584099ed3b16cfb4db4cd42c42dfbdf21bafcc438f3875a66d273b0346075630b23731fd6ddf79fe9bf4074e36e881ab168c07d7ad29befa12f49e0fc270bca01c5771f150219" },
+        VectorMsg { payload_hex: "2b6a7a18bd3ebbfba36235452825f1d12ec02eec97e78f3df1080746dae6467d", ciphertext_hex: "8f9aa9c187f3e97e244a6b9ed7635d9119bc8efb9c2f7b0a544c28b013da677a49faff80614e7974e243dc575a3323a2d3a2e38bd65d4f973999e0296cf0b72e0988d4307a5daba8b7afbda075bda6645e7165c849f174c3b15bce4e161719752c611b0a0cf4ad7863c4add8f8377d569a989ee61b2bf646dda99ae331578c24" },
+        VectorMsg { payload_hex: "7c98b1b83e4b309e69eb81a3d3a7f6e1a64ef7f61e9e81f4d7712edaa30deee4", ciphertext_hex: "579ed4b4f653b23714b516620c31ca04144f8adb50f71b4fa490cb814196918e7ab7c7ef1dbe7133121eb4b5b93d9e36" },
+        VectorMsg { payload_hex: "00a4ddb4e340313a693e95bdebf462f4164054eb7ad54732046419676ba61f91", ciphertext_hex: "2af27c8b4eb08d45c97cd920063d32967724d1551acef3ddfe7c38793f49159bc657bd64867df553b3b949e10d993253" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_KKpsk0+psk2_25519_AESGCM_BLAKE2s" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KKpsk0+psk2_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "86880270f1b75654b58530ac2286fea769030c9b8f407ae855cac2f91212d81c",
+        init_ephemeral_hex: "252be81b10b4a9ee67888d0fa3dc6bc7e69b3c89ee6d3209454a73f4d515e75f",
+        init_remote_static_hex: "586a5776f5e7dde992e48a700d96ff57f700d8199743a643e994b37c83a2ff3f",
+        resp_static_hex: "898d129c405ec59ec9d6faead9fe779564cfb8d4a5289ef676f085a842c52599",
+        resp_ephemeral_hex: "ab1bc34d1130835606a67fb08e0510a1f09e76f29707e67288e3f4f4163b96c7",
+        resp_remote_static_hex: "80efe376fcc1fd41f2b92e41983a38332a9dbcdd856f6588a279d2325891e55a",
+        init_psks_hex: ["0aad78824127dd9be195642ed3e1c2cf28f6ec1fc779d0bb96e6237b72e22720", "03e7a403d663ed8112418582db1e8165e8b7df74a8f847587bcce4569ba67805"],
+        resp_psks_hex: ["0aad78824127dd9be195642ed3e1c2cf28f6ec1fc779d0bb96e6237b72e22720", "03e7a403d663ed8112418582db1e8165e8b7df74a8f847587bcce4569ba67805"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "3bdc428bc731a2902cacd6d7be1df3d0a916472f0d29d3040f470bf7db37581a", ciphertext_hex: "1993cb3cc15b8061a49593c21f6adf46664c60dd55ca1c6d905f16f2b2363c6172d0b901aef91aa8f875ac62623d5baa1211ec530ccc3e41d53d15b60c4de64297e24a2d83042db0e8edfec0a7f673a5" },
+        VectorMsg { payload_hex: "8dbb15146442e84777c84ce9a04f4399d364a2fe96e0d4a5099da7a6d60fdedb", ciphertext_hex: "a2db636ec16f22b6533326a50a7b1491421af6979716556859824faff8c61029593f80f840acdc5080508ea5e223638e81036b3fecc177444a311a332b328ddd131a725bb70581e490f2156a5f37da35" },
+        VectorMsg { payload_hex: "2bb8ac2d18bf5499a08de19faf556e5b3b654fc16dc440bf823915e4e9f28f69", ciphertext_hex: "0eced200d79407a7cb3996b89cd30abe038597284968b41d43a0b19c12c2bc058777acaafb2d4729db8a824c682e72d7" },
+        VectorMsg { payload_hex: "bdbe7d49b587ac4f84b7bcd55746bf81dc9986a4bde7e0500713de483666d7ee", ciphertext_hex: "4eb006af8061b508f9474b420c5cf296522a1569d8c011cee3f141f01e78884d3d7a74d1c164008870885216d55729b6" },
+    ],
+    })?
+}
+
+test "vectors snow multi-psk: Noise_KNpsk1+psk2_25519_AESGCM_BLAKE2b" {
+    verify_standard_vector(StandardVector {
+        protocol_name: "Noise_KNpsk1+psk2_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        resp_prologue_hex: "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+        init_static_hex: "303b31d6b39c035d1f8d686d7caa7226be0e3d3dd93cff0f443b27b6c9f1908a",
+        init_ephemeral_hex: "fe55cfc121da4bd6d183d197050dd1df5f55a6b4a0f1464976574c9232090708",
+        init_remote_static_hex: "",
+        resp_static_hex: "",
+        resp_ephemeral_hex: "254c309397fd1a449ba19e42c6e2f9ee71c751afe7145aed8a0d6fa90c0fd361",
+        resp_remote_static_hex: "7785683d073ca2d65fbedc3c98eb261b23bd5c12c19204ab5272d0e0dbd8cd14",
+        init_psks_hex: ["afa560efc6da3cac297af3153c5ef3295443f4596895b5a7cd69e8c4e58139e4", "bcf602868b5923c0943a88c3d18a9cfa5c18e426a6f642c121d2d56cac3d3cff"],
+        resp_psks_hex: ["afa560efc6da3cac297af3153c5ef3295443f4596895b5a7cd69e8c4e58139e4", "bcf602868b5923c0943a88c3d18a9cfa5c18e426a6f642c121d2d56cac3d3cff"],
+        handshake_hash_hex: "",
+        messages: [
+        VectorMsg { payload_hex: "64535be52f4211865139b27f874442ace24a1e87784fae5a1084b9e343121c9d", ciphertext_hex: "b533e352bc502b47ee4ef96bd62ceff838ccbdfdcc4f5461db29deaa44bc3052ba63ba3b6fa07f03e002069f327f8308fc36d11368a6b85e1bf99701e1b13ea8295ca28019b97978b540e1e21062b1e3" },
+        VectorMsg { payload_hex: "c1ac66d8194391ebf96e355d479a467aee7fc2bbf5bea6aa7646f9f3b243068f", ciphertext_hex: "07ccec8fc84e73dfa43819b8ec44a9d3383bd679cc0c54b6dd5d144ef58d0530028430da87b1030cfc1c92bfb03961cf1e1ff2fabf098fca2b9742c204c5c4427ec42f63b5f61f6c7bf4a3c662898d9a" },
+        VectorMsg { payload_hex: "49f0d02ee64d99e3bdbaa0a6cb2f2749ed97322b8325a4e151313aa4d42fdc29", ciphertext_hex: "65dbc5387e60fa9fdb9cdb04a48d2ec921c0c1ffc93f7f2fa3ee41dd8fa2e318336b86eddbaa0e840b63fee4bc870298" },
+        VectorMsg { payload_hex: "f024bad0e9448d18069929ee51338e0623cd585b079eb5ba7ae19c29e4c6662b", ciphertext_hex: "de6328459088541faa3986583b7932af05de870b60ff07b457e11ba4d79efd27f25a5dca90d72784b29ac5e37c847b4d" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_ChaChaPoly_SHA256" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_ChaChaPoly_SHA256",
+        fallback_protocol: "Noise_XXfallback_25519_ChaChaPoly_SHA256",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "ecabd6cfc98cb5d46b2abdc22bf2c3e8dc97e40fc019eff2da912db4f19266c6",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944a5ee5bed9cfbd66a10caecd9c3d7712389cd8b2b9d6f085cf010d25d4a8efd8088e4cf0f017e5421a790b54b870c619834ebc7c2cc0b3e94ccd34041845046332081c1bd470deb1197d20a352dedcd80" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c95caa5acaf9a7cf34254947f0d8da9233b3a4a57993c4d824696e4b1cef496cb18dd4f1769969fbb0551ee2d4b6edd0084b2a393fd6abd60235cc1b608d2df210b208d2f0eb8aea090a565d95d91e" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "1ec24f2fa67db6f7335bb7e2848571f4be76ae6702fd2123465e59e6f92f020aec4171e275fc91649d9ebedc91a507ec5bf745ec726d4ff246b6d4f460ac30e6b281174289a9ffd34722a8" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "a5bfb0ca1ccf0e51d4fb1db0b6ca2e4a7d6e8c5f99a855f9acd085" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "2b9ceb93e255064971cd959b919cc6f005563e4b23b13ebf302ceac191c753ea08" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "174007173d84dad19f968e1721b7bb68095143a4377a75d7e07f40a07f79a52deda1114224" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_ChaChaPoly_SHA512" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_ChaChaPoly_SHA512",
+        fallback_protocol: "Noise_XXfallback_25519_ChaChaPoly_SHA512",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "8a6cce86cce99ffcca5fa8ef912883823debb06721311b77ea64c2db7eba364d37f94f712dea812832b3515857296f028a9c8b2b5f44185b559f350a11849f82",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79449696832c68f03dc5c478860c0b20e43546beedd2640fe3a2ae34e0bcb8c4647c1355b54c1de9435c66c5616c97259848aaebe8552de4e2b11d2e9aefb9e9e1c45984760b05fff746dc78497a202fc03a" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088439b7bf2045bb041eba16516c75be8c236f1edd76124683d1abcfdf9d7117845d16d44f3cbe90f1c74265994bb4547f2817ebee6dfee7cdad411681201c4f540c948fc078c334693cd902b869be79f31" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "d75c6f5b38720f723e50a535ce5024c38f59131cf64d84d5edb6f38822c3ed2966a382934b8b9d0e1be07babed66b10e83b87cc70ae80c847a3b85c4d8be581cdd9f15eca82a13ea35de35" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "c394825f74019ec285183c85f29cbf73fb3d196d3413b183b572f1" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "5b5bca4494d23102268a964d9d33429a1f60e9cd4a27313424723bdd44a2d8c080" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "869499944f76ca0e32898c0b4148bcea144f681ef6ed6857f820eff73488fd86a29d9a25d7" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_ChaChaPoly_BLAKE2s" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_ChaChaPoly_BLAKE2s",
+        fallback_protocol: "Noise_XXfallback_25519_ChaChaPoly_BLAKE2s",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "54e424c6564898d6540f925faaa56516967c1b7847f4cac83016b6d1d318288a",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944aea61f2c1efc2d9700814dc96a8d8fba4351274cc18ef3cdf9aa8488c631200600a2e13226dabd61a6ee54f294d3275a4d760796d51f12d27c25fad320cbea15db09f78f3125d390ddc0c791f20b6387" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843a40f686fb88e6c8f3bd4118270ef4b307cd0a48ccc2ae47229331d883d706fc8478163e29de1ef9d569fd272fe5c4a5f2ac29659aee6ce683df9139413948262cfc43295dfc39667b275b92d75db48" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "01b3fe36dbc8e08d4d5407b7e4aafcb6d4b670dec1a8eb50816eebf94964ea713cdc8954d82be8e24a6821dc8dd45556ab69a29474571b0d8ba936386b6a72b514ac45b8df99b8f70ba02f" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "dcf3293c98642cd2791d2c6f3232ef939d773f47b859f512dca93d" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "76414651614f48038de613c234da59c2e75bfbb5c87e33126e8e57c97fc9f721e5" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "016f26702eb62b6822c50df2ca05cd9e467d254232cfd8b497bb5e3f976aa1861bbd7e685b" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_ChaChaPoly_BLAKE2b" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_ChaChaPoly_BLAKE2b",
+        fallback_protocol: "Noise_XXfallback_25519_ChaChaPoly_BLAKE2b",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "9ca839672840ab3f239a4d1d7136ecde9b3cb8244c0fdc7d6c56f4e394144a54d28326d042ef30d8f253c977efce03d8f728686540672a9eac53dbf9b4c28b57",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794444c103b601479a745cc5cd1ecd456f07a5a585a145b4f0615d73bc68b751c82579de1ae62e1fcd8306ed051c75490898075cce39b302acf9860aa7f091a62712e45e9e51fba842fb2a610aba665fbba5" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437714fb2cf42a1fc018c24b3bd16731f9a1c1e476d4bd0d0ebcc53cd970d46776ce4e0dff06f00d13dcbac05019986e45929d9e70ce9f27b60ddc4b7ecbc06093bfe336d88f9fc2f0c923439b76bd3b" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "fb87f74cbf441d50f7ebe2e1cb265138de3f2070cc34a12461382ecbef625feed719f4e89385e0875a81e64228b6763b4eaf0ea4d6f0f9822534909bdcd0f5d1966f62be436195577993c7" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "a1ad6dc722186ef50b242f90f68a7c713e922f257c2739d5dfc956" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "733ad645ff63a8fc84129292f40ea7436b7277637a57b434a2d72eccf5fcaf36dc" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "5cb9704868319542e03376b53a2ca844910524e7826c4f4a8f5442a6466db486b8ec9d72b4" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_AESGCM_SHA256" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_AESGCM_SHA256",
+        fallback_protocol: "Noise_XXfallback_25519_AESGCM_SHA256",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "07c36d69147bca9eb6b2027bfe8dc6b1ebb24b50d60d99365e402164786204e3",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944b8d8614bb060f41b87643b3aafb8212040d88e76814403c76a78836002844f61270ba7797d441a896debf6911afadab12354107db3c9019bd97d60a87c11e917f7d6d93aa265404c8e8b83065fb8f73c" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843824e059afdb8c2f7397b7b398d84a6cde4178068ad7976bd04793a16ce9d308cc9f2e8b305a36473303f9ba24d6a92d02c279ebeeab1283fe1543fce646f4b086d148d0475becd37d9cf3f2e32d862" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "8c2db1c7f7485b1c5dcc2275c19665b2aed8f0fd9dcb02944ffbbd4ea4f4553fd6a39413af97ad06e1bbb1ba65b8eafc616c6fbc51d425b1c8f4e114cb017f58286c87ab62e06f6f2f51e5" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "da246c13a9f1e6d5a18298a9970451ba151b295c7f15619ce5f7e6" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "51e0d9073c90840f503f94564574dccb5eb7055eb0b175f1972b35b6b0a1dc5a78" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "2926988f3d1036a019c5687f12e8b8c3f6b7b750013cbfb9349517355f35e318e196085154" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_AESGCM_SHA512" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_AESGCM_SHA512",
+        fallback_protocol: "Noise_XXfallback_25519_AESGCM_SHA512",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "2f56227a97846c8c3ff0c780e88f5764055a0b1a24a37e2c021f79c42b09c9d2a942c3010146b615df038f0b78b1abf1623058f9ef5a468b778ee77320797fa4",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f550090c72302515e2be8229fca829f6fbe5e08ae6e8b948c972af4bac986ef0e6481799a93f945aee0ff21374d789625d61019c705f9e83f44d4673571701337ece1142de87b912ebe77d140f2b3614" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c6d37b52a6afef7f91a0a6f81dfda63969041193c75495b0796d5a7d390412b574dc1a7e9aead70ba9f251a3fbcc03972c9c9d2339bbc3f41fb9cae5d9bc71444f80ff0be087587cdd75414fcdd220" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "6f810ae925fcf83d38f198e3da5115206421e6dfdf4e5979a064239cd2491e934255d9f70483c56283dc65d75ab8aeb45132680f0f0a9a8fa066105e6094bff8a401c1c6e7cfb53b7a7e2c" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "bf88963de8d3f841120557881664410fccff4b8554f9389501b619" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "8b0a9f6d4e08863352eb76b039b7882fe6f6815c6d4ec66a8ad5dc8a2d4a84a274" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "93aa1992ce6fb3a89959a105acd7dbb3670d479c99f1855a30063ee9e7be3d7e2860b48ce1" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_AESGCM_BLAKE2s" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_AESGCM_BLAKE2s",
+        fallback_protocol: "Noise_XXfallback_25519_AESGCM_BLAKE2s",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "de0e8dbbb962f0b73378bccc25a2ef40f4ec3f8b4e43baba8fcc73ba8df94484",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ed93427f5ee7e5dc36e2c7af485bcfda1480c4dcf85fb8ae926a0f8fb4f8b68afb0aa6610e645b04fbec834602d138e25b5ef7e9bd3ffbf1b1c260f6325d933ebf184f0d222a6bdb85f021d26da160b4" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088436b7001264b33fa645d5cad525a8d5087034d53ede68f5cadaa385670a348c03ea578d5f4220cf2a43170ae4da54956fec41a8419452017121575cbbcb05921404891ab9a30ec1a2d46579a16e4e8ff" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "b598f88374aaac2dea9220750a5cb679abda62fc035b0be5c5495cb39fd031f4c57c39498a35a2ce6a667bfb3794ae4255a3e22711c68700a772907374d586149dc6f141374a1474288166" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "66b8a3a2b3c6617d3da97e82635c2120dce581e90637568aacdd10" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "31f442c4b0b10050d9973ba6dcc014c0c595da40f14005e4d7f29c05c9ff082a7c" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "8525d6cf5bde8485892af48c4ce8dcc80c5edf55d42133b8cdb2bd6c79bd77ed468617fef9" },
+    ],
+    })?
+}
+
+test "vectors noise-c fallback: Noise_XXfallback_25519_AESGCM_BLAKE2b" {
+    verify_fallback_vector(FallbackVector {
+        initial_protocol: "Noise_IK_25519_AESGCM_BLAKE2b",
+        fallback_protocol: "Noise_XXfallback_25519_AESGCM_BLAKE2b",
+        init_prologue_hex: "50726f6c6f677565313233",
+        resp_prologue_hex: "50726f6c6f677565313233",
+        init_static_hex: "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+        init_ephemeral_hex: "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+        init_remote_static_hex: "f215fe4ad54b354588d3fa52166179b723b9a211ec67167b9bf1729260972a23",
+        resp_static_hex: "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+        resp_ephemeral_hex: "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+        handshake_hash_hex: "9a8d5d4cca5e53e3ed14f9e4e9433c98de38a66ca75ab774e482aca933c220d03107b41de066a468467a883c4e64a3840d9663cfbdf4f240b4ffe6ba72d08630",
+        messages: [
+        VectorMsg { payload_hex: "4c756477696720766f6e204d69736573", ciphertext_hex: "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944a3bec64026bf7a2212bbc71f2ae92411b8bbf4dcf1669077d7aea24eefa6346d0599b3599c0105353c1d0cb8b001aedec0d5d87c86476a5ac021cd1bbb7797fedcfdc796e8da71e9d555e54f64ba35bb" },
+        VectorMsg { payload_hex: "4d757272617920526f746862617264", ciphertext_hex: "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381469e1b2a26e7264f47d96962498496bd8c3337ab6816e4f8fc32bac5f4975c4fcae5bd5c8b29a23a729bb6109a1deea2e45b4403e7a8418f399cea1b950549cab2d30dce917ef8ea32c9214eab81" },
+        VectorMsg { payload_hex: "462e20412e20486179656b", ciphertext_hex: "790e1f3073ef8a3d71c807a62e0c401084c20ee9a3973a500fdf870d5aa1e20eeed6d24d7f527448e3d1d0244f2d72cdc88ebb73c85d6f299d34e9b1a56fe664446d57c0daceacf39c2d3e" },
+        VectorMsg { payload_hex: "4361726c204d656e676572", ciphertext_hex: "5dbee193adc0271c3fb937332e08480993d902bcb6f2cf3d07d0dd" },
+        VectorMsg { payload_hex: "4a65616e2d426170746973746520536179", ciphertext_hex: "deb9b15e5eb30116b86fb8e79af7485f279c3dbcb14d53fa51abd705ec606f4ab0" },
+        VectorMsg { payload_hex: "457567656e2042f6686d20766f6e2042617765726b", ciphertext_hex: "62531f912d9e78b2360e906a5378c604cf755bdd5c7dc78f5486327c2181766f4403264781" },
+    ],
+    })?
+}

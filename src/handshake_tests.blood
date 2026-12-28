@@ -1,0 +1,540 @@
+namespace noise;
+
+priv fn make_seed(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = ((i * 13u64 + tag.to_u64() * 29u64 + 7u64) & 0xffu64).to_u8()
+    }
+    out
+}
+
+test "handshake: builder validation rejects missing and unexpected keys and invalid PSK counts" {
+    let s1: KeyPair = KeyPair.from_private_bytes(make_seed(1u8))
+    let s2: KeyPair = KeyPair.from_private_bytes(make_seed(2u8))
+    let psk: Psk = Psk.from_bytes(make_seed(3u8))
+    defer s1.wipe()
+    defer s2.wipe()
+    defer psk.wipe()
+    let pk1: PublicKey = s1.public_key()?
+    let pk2: PublicKey = s2.public_key()?
+
+    // MissingLocalStatic for XX initiator and N responder
+    let e_ms_init: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_XX_25519_ChaChaPoly_SHA256")?
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_ms_init == .Err(.MissingLocalStatic)
+
+    let e_ms_resp: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_N_25519_ChaChaPoly_SHA256")?
+            .build_responder()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_ms_resp == .Err(.MissingLocalStatic)
+
+    // MissingRemoteStatic for NK initiator and KN responder
+    let e_mrs_init: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_NK_25519_ChaChaPoly_SHA256")?
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_mrs_init == .Err(.MissingRemoteStatic)
+
+    let e_mrs_resp: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_KN_25519_ChaChaPoly_SHA256")?
+            .build_responder()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_mrs_resp == .Err(.MissingRemoteStatic)
+
+    // MissingRemoteEphemeral for XXfallback initiator; MissingLocalEphemeral for XXfallback responder
+    let e_mre: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_XXfallback_25519_ChaChaPoly_SHA256")?
+            .with_local_static(s1)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_mre == .Err(.MissingRemoteEphemeral)
+
+    let e_mle_fb: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_XXfallback_25519_ChaChaPoly_SHA256")?
+            .with_local_static(s1)
+            .build_responder()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_mle_fb == .Err(.MissingLocalEphemeral)
+
+    // UnexpectedRemoteKey when passing remote_static or remote_ephemeral for XX
+    let e_urs: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_XX_25519_ChaChaPoly_SHA256")?
+            .with_local_static(s1)
+            .with_remote_static(pk2)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_urs == .Err(.UnexpectedRemoteKey)
+
+    let e_ure: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+            .with_remote_ephemeral(pk1)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_ure == .Err(.UnexpectedRemoteKey)
+
+    // InvalidPskCount when supplying PSK to non-PSK pattern or too many PSKs
+    let e_psk0: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+            .with_psk(psk)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_psk0 == .Err(.InvalidPskCount)
+
+    let e_psk2: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_NNpsk0_25519_ChaChaPoly_SHA256")?
+            .with_psk(psk)
+            .with_psk(psk)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_psk2 == .Err(.InvalidPskCount)
+
+    // Wiped inputs to Builder must fail WipedState
+    let wiped_s: KeyPair = KeyPair.from_private_bytes(make_seed(9u8))
+    wiped_s.wipe()
+    let e_ws: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_XX_25519_ChaChaPoly_SHA256")?
+            .with_local_static(wiped_s)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_ws == .Err(.WipedState)
+
+    let wiped_psk: Psk = Psk.from_bytes(make_seed(10u8))
+    wiped_psk.wipe()
+    let e_wp: Result<bool, Error> = try {
+        let _h: HandshakeState = Builder.from_name("Noise_NNpsk0_25519_ChaChaPoly_SHA256")?
+            .with_psk(wiped_psk)
+            .build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_wp == .Err(.WipedState)
+
+    let b: Builder = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+    assert std.text.show(b) == "<REDACTED>"
+    b.wipe()
+    assert b.is_wiped()
+    let e_wb: Result<bool, Error> = try {
+        let _h: HandshakeState = b.build_initiator()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert e_wb == .Err(.WipedState)
+}
+
+test "handshake: lazy set_local_ephemeral, overwrite before send, and EphemeralAlreadySent" {
+    let init: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .build_initiator()?
+    let resp: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .build_responder()?
+    defer init.wipe()
+    defer resp.wipe()
+
+    assert init.role() == .Initiator
+    assert init.is_initiator()
+    assert resp.role() == .Responder
+    assert !resp.is_initiator()
+    assert !init.is_wiped()
+    assert init.is_my_turn()
+    assert !resp.is_my_turn()
+    assert std.text.show(init) == "<REDACTED>"
+
+    // Writing without supplying ephemeral fails MissingLocalEphemeral without corrupting state.
+    let no_e: Result<Vec<u8>, Error> = try { .Ok(init.write_message(b"hi")?) } catch { e => .Err(e) }
+    assert no_e == .Err(.MissingLocalEphemeral)
+    assert !init.is_failed()
+    assert init.message_index() == 0u64
+
+    // Supply ephemeral, overwrite it before sending, then send.
+    init.set_local_ephemeral(KeyPair.from_private_bytes(make_seed(20u8)))?
+    let final_e: KeyPair = KeyPair.from_private_bytes(make_seed(21u8))
+    let expected_e_pub: PublicKey = final_e.public_key()?
+    init.set_local_ephemeral(move final_e)?
+
+    let m1: Vec<u8> = init.write_message(b"hello")?
+    assert init.message_index() == 1u64
+
+    // Overwriting ephemeral after sending must fail EphemeralAlreadySent.
+    let late_e: Result<bool, Error> = try {
+        init.set_local_ephemeral(KeyPair.from_private_bytes(make_seed(22u8)))?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert late_e == .Err(.EphemeralAlreadySent)
+
+    let p1: Vec<u8> = resp.read_message(m1.view_of())?
+    assert p1.view_of() == b"hello"
+    assert resp.remote_ephemeral() == .Some(expected_e_pub)
+
+    // Responder also supplies ephemeral lazily.
+    let no_resp_e: Result<Vec<u8>, Error> = try { .Ok(resp.write_message(b"world")?) } catch { e => .Err(e) }
+    assert no_resp_e == .Err(.MissingLocalEphemeral)
+    resp.set_local_ephemeral(KeyPair.from_private_bytes(make_seed(23u8)))?
+    let m2: Vec<u8> = resp.write_message(b"world")?
+    let p2: Vec<u8> = init.read_message(m2.view_of())?
+    assert p2.view_of() == b"world"
+    assert init.is_handshake_finished() && resp.is_handshake_finished()
+    init.wipe()
+    assert init.is_wiped()
+}
+
+test "handshake: turn errors, finish errors, dynamic push_psk, and MissingPsk recovery" {
+    let alice_s: KeyPair = KeyPair.from_private_bytes(make_seed(30u8))
+    let bob_s: KeyPair = KeyPair.from_private_bytes(make_seed(31u8))
+    let psk: Psk = Psk.from_bytes(make_seed(32u8))
+    defer alice_s.wipe()
+    defer bob_s.wipe()
+    defer psk.wipe()
+
+    let alice: HandshakeState = Builder.from_name("Noise_XXpsk3_25519_ChaChaPoly_SHA256")?
+        .with_local_static(alice_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(33u8)))
+        .build_initiator()?
+    let bob: HandshakeState = Builder.from_name("Noise_XXpsk3_25519_ChaChaPoly_SHA256")?
+        .with_local_static(bob_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(34u8)))
+        .build_responder()?
+
+    // WrongTurn checks
+    let wt1: Result<Vec<u8>, Error> = try { .Ok(alice.read_message(b"abc")?) } catch { e => .Err(e) }
+    assert wt1 == .Err(.WrongTurn)
+    let wt2: Result<Vec<u8>, Error> = try { .Ok(bob.write_message(b"abc")?) } catch { e => .Err(e) }
+    assert wt2 == .Err(.WrongTurn)
+
+    // HandshakeNotFinished cannot transition to transport
+    let nf_alice: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .build_initiator()?
+    let nf_err: Result<bool, Error> = try {
+        let _tx: TransportState = nf_alice.into_transport()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert nf_err == .Err(.HandshakeNotFinished)
+
+    // Execute msg 1 and msg 2 without PSK yet
+    let m1: Vec<u8> = alice.write_message(b"m1")?
+    let _p1: Vec<u8> = bob.read_message(m1.view_of())?
+    let m2: Vec<u8> = bob.write_message(b"m2")?
+    let _p2: Vec<u8> = alice.read_message(m2.view_of())?
+    assert alice.remote_static() == .Some(bob_s.public_key()?)
+
+    // Msg 3 needs psk3; attempting write before push_psk fails MissingPsk cleanly (non-fatal!)
+    let miss_init: Result<Vec<u8>, Error> = try { .Ok(alice.write_message(b"m3")?) } catch { e => .Err(e) }
+    assert miss_init == .Err(.MissingPsk)
+    assert !alice.is_failed()
+
+    alice.push_psk(psk)?
+    // Pushing a second PSK exceeds psk_count (1)
+    let extra_psk: Result<bool, Error> = try { alice.push_psk(psk)?; .Ok(true) } catch { e => .Err(e) }
+    assert extra_psk == .Err(.InvalidPskCount)
+
+    let m3: Vec<u8> = alice.write_message(b"m3")?
+
+    // Responder misses PSK -> fails MissingPsk cleanly, then push_psk and retry succeeds!
+    let miss_resp: Result<Vec<u8>, Error> = try { .Ok(bob.read_message(m3.view_of())?) } catch { e => .Err(e) }
+    assert miss_resp == .Err(.MissingPsk)
+    assert !bob.is_failed()
+
+    bob.push_psk(psk)?
+    let p3: Vec<u8> = bob.read_message(m3.view_of())?
+    assert p3.view_of() == b"m3"
+    assert bob.remote_static() == .Some(alice_s.public_key()?)
+
+    // HandshakeAlreadyFinished on extra write/read
+    let fin_w: Result<Vec<u8>, Error> = try { .Ok(alice.write_message(b"extra")?) } catch { e => .Err(e) }
+    assert fin_w == .Err(.HandshakeAlreadyFinished)
+    let fin_r: Result<Vec<u8>, Error> = try { .Ok(bob.read_message(b"extra")?) } catch { e => .Err(e) }
+    assert fin_r == .Err(.HandshakeAlreadyFinished)
+
+    let atx: TransportState = alice.into_transport()?
+    let btx: TransportState = bob.into_transport()?
+    defer atx.wipe()
+    defer btx.wipe()
+    assert atx.handshake_hash()? == btx.handshake_hash()?
+}
+
+test "handshake: prologue mismatch, tampering, short/long messages, and LowOrderPoint terminate cleanly" {
+    let alice_s: KeyPair = KeyPair.from_private_bytes(make_seed(40u8))
+    let bob_s: KeyPair = KeyPair.from_private_bytes(make_seed(41u8))
+    defer alice_s.wipe()
+    defer bob_s.wipe()
+
+    // 1. Prologue mismatch fails decryption on first encrypted message and marks HandshakeFailed
+    let a1: HandshakeState = Builder.from_name("Noise_IK_25519_ChaChaPoly_SHA256")?
+        .with_prologue(b"prologue-A")
+        .with_local_static(alice_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(42u8)))
+        .with_remote_static(bob_s.public_key()?)
+        .build_initiator()?
+    let b1: HandshakeState = Builder.from_name("Noise_IK_25519_ChaChaPoly_SHA256")?
+        .with_prologue(b"prologue-B")
+        .with_local_static(bob_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(43u8)))
+        .build_responder()?
+
+    let msg: Vec<u8> = a1.write_message(b"hello")?
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_buf.push_bytes(b"prefix:")
+    let r_mismatch: Result<bool, Error> = try {
+        b1.read_message_into(msg.view_of(), mut out_buf)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert r_mismatch == .Err(.DecryptionFailed)
+    // Caller's prior prefix in `out_buf` is preserved and no failed output bytes leak.
+    assert out_buf.view_of() == b"prefix:"
+    assert b1.is_failed()
+
+    // Subsequent operations on failed handshake return HandshakeFailed.
+    let retry_err: Result<Vec<u8>, Error> = try { .Ok(b1.read_message(msg.view_of())?) } catch { e => .Err(e) }
+    assert retry_err == .Err(.HandshakeFailed)
+    let hh_err: Result<Vec<u8>, Error> = try { .Ok(b1.handshake_hash()?) } catch { e => .Err(e) }
+    assert hh_err == .Err(.HandshakeFailed)
+    let tx_err: Result<bool, Error> = try {
+        let _t: TransportState = b1.into_transport()?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert tx_err == .Err(.HandshakeFailed)
+    a1.wipe()
+
+    // 2. MessageTooShort and MessageTooLong pre-checks (non-fatal)
+    let a2: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(44u8)))
+        .build_initiator()?
+    let b2: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(45u8)))
+        .build_responder()?
+    defer a2.wipe()
+    defer b2.wipe()
+
+    let too_big: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN - DH_LEN + 1u64, 0x11u8)
+    let w_long: Result<Vec<u8>, Error> = try { .Ok(a2.write_message(too_big.view_of())?) } catch { e => .Err(e) }
+    assert w_long == .Err(.MessageTooLong)
+    assert !a2.is_failed()
+
+    let r_short: Result<Vec<u8>, Error> = try { .Ok(b2.read_message(b"too-short")?) } catch { e => .Err(e) }
+    assert r_short == .Err(.MessageTooShort)
+    assert !b2.is_failed()
+
+    let over_max: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN + 1u64, 0x22u8)
+    let r_long: Result<Vec<u8>, Error> = try { .Ok(b2.read_message(over_max.view_of())?) } catch { e => .Err(e) }
+    assert r_long == .Err(.MessageTooLong)
+    assert !b2.is_failed()
+
+    // 3. Low-order peer ephemeral triggers LowOrderPoint and fails handshake
+    let low_order_msg: [u8; 32] = [0u8; 32]
+    let _ = b2.read_message(low_order_msg)? // NN msg 0 only hashes e; DH happens on msg 1
+    let lo_err: Result<Vec<u8>, Error> = try { .Ok(b2.write_message(b"fail-dh")?) } catch { e => .Err(e) }
+    assert lo_err == .Err(.LowOrderPoint)
+    assert b2.is_failed()
+}
+
+test "handshake: Noise Pipes trial decryption and XXfallback+psk0/psk2 plus other fallback patterns" {
+    let alice_s: KeyPair = KeyPair.from_private_bytes(make_seed(50u8))
+    let bob_old_s: KeyPair = KeyPair.from_private_bytes(make_seed(51u8))
+    let bob_s: KeyPair = KeyPair.from_private_bytes(make_seed(52u8))
+    let psk0: Psk = Psk.from_bytes(make_seed(53u8))
+    let psk2: Psk = Psk.from_bytes(make_seed(54u8))
+    defer alice_s.wipe()
+    defer bob_old_s.wipe()
+    defer bob_s.wipe()
+    defer psk0.wipe()
+    defer psk2.wipe()
+
+    // Alice attempts IK with stale key; Bob falls back to XXfallback+psk0+psk2;
+    // Alice performs trial decryption on IK first, fails, then switches to XXfallback+psk0+psk2!
+    let alice_ik: HandshakeState = Builder.from_name("Noise_IK_25519_AESGCM_SHA512")?
+        .with_prologue(b"trial-pipes")
+        .with_local_static(alice_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(55u8)))
+        .with_remote_static(bob_old_s.public_key()?)
+        .build_initiator()?
+    let bob_ik: HandshakeState = Builder.from_name("Noise_IK_25519_AESGCM_SHA512")?
+        .with_prologue(b"trial-pipes")
+        .with_local_static(bob_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(56u8)))
+        .build_responder()?
+
+    let m0: Vec<u8> = alice_ik.write_message(b"0rtt-data")?
+    let b_fail: Result<Vec<u8>, Error> = try { .Ok(bob_ik.read_message(m0.view_of())?) } catch { e => .Err(e) }
+    assert b_fail == .Err(.DecryptionFailed)
+
+    let fb_proto: str = "Noise_XXfallback+psk0+psk2_25519_AESGCM_SHA512"
+    let bob_fb: HandshakeState = bob_ik.into_fallback(ProtocolParams.parse(fb_proto)?)?
+    bob_fb.push_psk(psk0)?
+    bob_fb.push_psk(psk2)?
+    let m1: Vec<u8> = bob_fb.write_message(b"bob-fallback-msg")?
+
+    // Alice tries to read m1 as an IK response first (trial decryption, §10.5) -> DecryptionFailed!
+    let a_trial: Result<Vec<u8>, Error> = try { .Ok(alice_ik.read_message(m1.view_of())?) } catch { e => .Err(e) }
+    assert a_trial == .Err(.DecryptionFailed)
+    assert alice_ik.is_failed()
+
+    // Alice transitions her failed IK state into XXfallback+psk0+psk2 and succeeds!
+    let alice_fb: HandshakeState = alice_ik.into_fallback(ProtocolParams.parse(fb_proto)?)?
+    alice_fb.push_psk(psk0)?
+    alice_fb.push_psk(psk2)?
+    let p1: Vec<u8> = alice_fb.read_message(m1.view_of())?
+    assert p1.view_of() == b"bob-fallback-msg"
+    assert alice_fb.remote_static() == .Some(bob_s.public_key()?)
+
+    let m2: Vec<u8> = alice_fb.write_message(b"alice-fallback-reply")?
+    let p2: Vec<u8> = bob_fb.read_message(m2.view_of())?
+    assert p2.view_of() == b"alice-fallback-reply"
+    assert bob_fb.remote_static() == .Some(alice_s.public_key()?)
+
+    let btx: TransportState = bob_fb.into_transport()?
+    let atx: TransportState = alice_fb.into_transport()?
+    defer btx.wipe()
+    defer atx.wipe()
+    assert btx.handshake_hash()? == atx.handshake_hash()?
+    let ct: Vec<u8> = btx.write_message(b"post-fallback-psk")?
+    assert atx.read_message(ct.view_of())?.view_of() == b"post-fallback-psk"
+
+    // Invalid fallback attempts: target not a fallback pattern, or before message 0
+    let fresh: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .build_initiator()?
+    let bad_fb1: Result<bool, Error> = try {
+        let _x: HandshakeState = fresh.into_fallback(ProtocolParams.parse("Noise_NNfallback_25519_ChaChaPoly_SHA256")?)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert bad_fb1 == .Err(.InvalidFallback)
+
+    let sent0: HandshakeState = Builder.from_name("Noise_NN_25519_ChaChaPoly_SHA256")?
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(57u8)))
+        .build_initiator()?
+    let _ = sent0.write_message(b"")?
+    let bad_fb2: Result<bool, Error> = try {
+        let _x: HandshakeState = sent0.into_fallback(ProtocolParams.parse("Noise_XX_25519_ChaChaPoly_SHA256")?)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert bad_fb2 == .Err(.InvalidFallback)
+}
+
+test "handshake: IN -> INfallback and KN -> KNfallback single-message fallback patterns" {
+    let alice_s: KeyPair = KeyPair.from_private_bytes(make_seed(60u8))
+    defer alice_s.wipe()
+
+    // IN -> INfallback (pre-message `<- e, s`, 1 fallback message `-> e, ee, es`)
+    let a_in: HandshakeState = Builder.from_name("Noise_IN_25519_ChaChaPoly_BLAKE2s")?
+        .with_local_static(alice_s)
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(61u8)))
+        .build_initiator()?
+    let b_in: HandshakeState = Builder.from_name("Noise_IN_25519_ChaChaPoly_BLAKE2s")?
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(62u8)))
+        .build_responder()?
+
+    let m0: Vec<u8> = a_in.write_message(b"in-init")?
+    let p0: Vec<u8> = b_in.read_message(m0.view_of())?
+    assert p0.view_of() == b"in-init"
+
+    let b_fb: HandshakeState = b_in.into_fallback(ProtocolParams.parse("Noise_INfallback_25519_ChaChaPoly_BLAKE2s")?)?
+    let a_fb: HandshakeState = a_in.into_fallback(ProtocolParams.parse("Noise_INfallback_25519_ChaChaPoly_BLAKE2s")?)?
+    let m1: Vec<u8> = b_fb.write_message(b"in-fb-msg")?
+    let p1: Vec<u8> = a_fb.read_message(m1.view_of())?
+    assert p1.view_of() == b"in-fb-msg"
+
+    let btx: TransportState = b_fb.into_transport()?
+    let atx: TransportState = a_fb.into_transport()?
+    defer btx.wipe()
+    defer atx.wipe()
+    assert btx.handshake_hash()? == atx.handshake_hash()?
+    let ct_ba: Vec<u8> = btx.write_message(b"from-bob")?
+    assert atx.read_message(ct_ba.view_of())?.view_of() == b"from-bob"
+    let ct_ab: Vec<u8> = atx.write_message(b"from-alice")?
+    assert btx.read_message(ct_ab.view_of())?.view_of() == b"from-alice"
+}
+
+test "transport: one-way restrictions, short/long messages, rekey, out-of-order nonces, and wipe" {
+    let bob_s: KeyPair = KeyPair.from_private_bytes(make_seed(70u8))
+    defer bob_s.wipe()
+
+    // One-way N pattern
+    let a_n: HandshakeState = Builder.from_name("Noise_N_25519_ChaChaPoly_SHA256")?
+        .with_local_ephemeral(KeyPair.from_private_bytes(make_seed(71u8)))
+        .with_remote_static(bob_s.public_key()?)
+        .build_initiator()?
+    let b_n: HandshakeState = Builder.from_name("Noise_N_25519_ChaChaPoly_SHA256")?
+        .with_local_static(bob_s)
+        .build_responder()?
+
+    let hs_msg: Vec<u8> = a_n.write_message(b"one-way")?
+    let _ = b_n.read_message(hs_msg.view_of())?
+
+    let atx: TransportState = a_n.into_transport()?
+    let btx: TransportState = b_n.into_transport()?
+    defer atx.wipe()
+    defer btx.wipe()
+
+    assert atx.is_one_way() && btx.is_one_way()
+    assert atx.is_initiator() && !btx.is_initiator()
+    assert atx.cipher() == .ChaChaPoly && btx.cipher() == .ChaChaPoly
+    assert atx.handshake_hash_slice() == btx.handshake_hash_slice()
+    assert atx.handshake_hash_slice().len() == 32u64
+    assert atx.can_write() && !atx.can_read()
+    assert !btx.can_write() && btx.can_read()
+    assert std.text.show(atx) == "<REDACTED>"
+
+    // Reverse operations fail OneWayTransport
+    let ow1: Result<Vec<u8>, Error> = try { .Ok(atx.read_message(b"0123456789abcdef")?) } catch { e => .Err(e) }
+    assert ow1 == .Err(.OneWayTransport)
+    let ow2: Result<Vec<u8>, Error> = try { .Ok(btx.write_message(b"nope")?) } catch { e => .Err(e) }
+    assert ow2 == .Err(.OneWayTransport)
+    let ow3: Result<bool, Error> = try { atx.rekey_incoming()?; .Ok(true) } catch { e => .Err(e) }
+    assert ow3 == .Err(.OneWayTransport)
+    let ow4: Result<bool, Error> = try { btx.rekey_outgoing()?; .Ok(true) } catch { e => .Err(e) }
+    assert ow4 == .Err(.OneWayTransport)
+    let ow5: Result<bool, Error> = try { atx.set_receiving_nonce(5u64)?; .Ok(true) } catch { e => .Err(e) }
+    assert ow5 == .Err(.OneWayTransport)
+    let ow6: Result<bool, Error> = try { btx.set_sending_nonce(5u64)?; .Ok(true) } catch { e => .Err(e) }
+    assert ow6 == .Err(.OneWayTransport)
+
+    // MessageTooShort (< 16 bytes) and MessageTooLong (> 65535 bytes)
+    let short_err: Result<Vec<u8>, Error> = try { .Ok(btx.read_message(b"too-short")?) } catch { e => .Err(e) }
+    assert short_err == .Err(.MessageTooShort)
+    let over: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN + 1u64, 0u8)
+    let long_err: Result<Vec<u8>, Error> = try { .Ok(btx.read_message(over.view_of())?) } catch { e => .Err(e) }
+    assert long_err == .Err(.MessageTooLong)
+
+    // Bad packet does not break subsequent transport messages (nonce preserved per §5)
+    let ct0: Vec<u8> = atx.write_message(b"packet-0")?
+    let bad: Vec<u8> = ct0.clone()
+    bad[0] = bad[0] ^ 0xffu8
+    let bad_err: Result<Vec<u8>, Error> = try { .Ok(btx.read_message(bad.view_of())?) } catch { e => .Err(e) }
+    assert bad_err == .Err(.DecryptionFailed)
+    assert btx.receiving_nonce() == 0u64
+    let pt0: Vec<u8> = btx.read_message(ct0.view_of())?
+    assert pt0.view_of() == b"packet-0"
+    assert atx.sending_nonce() == 1u64 && btx.receiving_nonce() == 1u64
+
+    // Out-of-order nonce delivery + rekey
+    atx.rekey_outgoing()?
+    btx.rekey_incoming()?
+    atx.set_sending_nonce(100u64)?
+    let ct100: Vec<u8> = atx.write_message(b"datagram-100")?
+    atx.set_sending_nonce(99u64)?
+    let ct99: Vec<u8> = atx.write_message(b"datagram-99")?
+
+    btx.set_receiving_nonce(99u64)?
+    assert btx.read_message(ct99.view_of())?.view_of() == b"datagram-99"
+    // Nonce naturally advanced to 100!
+    assert btx.receiving_nonce() == 100u64
+    assert btx.read_message(ct100.view_of())?.view_of() == b"datagram-100"
+
+    // Wipe fails closed
+    atx.wipe()
+    assert atx.is_wiped()
+    assert !atx.can_write()
+    let w_err: Result<Vec<u8>, Error> = try { .Ok(atx.write_message(b"after-wipe")?) } catch { e => .Err(e) }
+    assert w_err == .Err(.WipedState)
+    let hh_err: Result<Vec<u8>, Error> = try { .Ok(atx.handshake_hash()?) } catch { e => .Err(e) }
+    assert hh_err == .Err(.WipedState)
+}

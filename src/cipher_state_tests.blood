@@ -1,0 +1,239 @@
+namespace noise;
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cipher_roundtrip(
+    mut enc: CipherState,
+    mut dec: CipherState,
+    ad: [u8],
+    plain: [u8],
+    mut ct_buf: std.bytes.Bytes,
+    mut pt_buf: std.bytes.Bytes,
+) fails { Error } {
+    ct_buf.clear()
+    pt_buf.clear()
+    enc.encrypt_with_ad_into(ad, plain, mut ct_buf)?
+    dec.decrypt_with_ad_into(ad, ct_buf.view_of(), mut pt_buf)?
+}
+
+test "cipher_state: unkeyed passthrough, initialize_key, clear_key, and nonce tracking" {
+    let cs: CipherState = CipherState.new(.ChaChaPoly)
+    assert cs.cipher() == .ChaChaPoly
+    assert !cs.has_key()
+    assert !cs.is_wiped()
+    assert cs.nonce() == 0u64
+    assert std.text.show(cs) == "<REDACTED>"
+
+    let passthrough: Vec<u8> = cs.encrypt_with_ad(b"ad", b"plaintext")?
+    assert passthrough.view_of() == b"plaintext"
+    assert cs.nonce() == 0u64
+
+    let dec_plain: Vec<u8> = cs.decrypt_with_ad(b"ad", b"plaintext")?
+    assert dec_plain.view_of() == b"plaintext"
+    assert cs.nonce() == 0u64
+
+    // Empty key cannot rekey.
+    let rekey_err: Result<bool, Error> = try { cs.rekey()?; .Ok(true) } catch { e => .Err(e) }
+    assert rekey_err == .Err(.EmptyKey)
+
+    let key: [u8; 32] = [0x33u8; 32]
+    cs.initialize_key(key)
+    assert cs.has_key()
+    assert cs.nonce() == 0u64
+
+    let ct: Vec<u8> = cs.encrypt_with_ad(b"ad", b"hello")?
+    assert ct.len() == 5u64 + TAG_LEN
+    assert cs.nonce() == 1u64
+
+    cs.clear_key()
+    assert !cs.has_key()
+    assert cs.nonce() == 0u64
+}
+
+test "cipher_state: ChaChaPoly and AESGCM encrypt/decrypt, nonce preservation on failure, and MAX_NONCE" {
+    let ciphers: [CipherChoice; 2] = [.ChaChaPoly, .AesGcm]
+    let key: [u8; 32] = [0x7bu8; 32]
+
+    for c in ciphers {
+        let enc: CipherState = CipherState.with_key(c, key)
+        let dec: CipherState = CipherState.with_key(c, key)
+        defer enc.wipe()
+        defer dec.wipe()
+
+        // Empty plaintext & empty AD
+        let ct0: Vec<u8> = enc.encrypt_with_ad(b"", b"")?
+        assert ct0.len() == TAG_LEN
+        assert enc.nonce() == 1u64
+        let pt0: Vec<u8> = dec.decrypt_with_ad(b"", ct0.view_of())?
+        assert pt0.is_empty()
+        assert dec.nonce() == 1u64
+
+        // Non-empty plaintext & AD
+        let ct1: Vec<u8> = enc.encrypt_with_ad(b"header", b"secret-msg")?
+        assert enc.nonce() == 2u64
+
+        // Wrong AD must fail DecryptionFailed and leave dec.nonce() at 1 (Revision 34 §5.1).
+        let bad_ad: Result<Vec<u8>, Error> = try {
+            .Ok(dec.decrypt_with_ad(b"wrong-header", ct1.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert bad_ad == .Err(.DecryptionFailed)
+        assert dec.nonce() == 1u64
+
+        // Tampered ciphertext bit must fail DecryptionFailed and leave dec.nonce() at 1.
+        let tampered: Vec<u8> = ct1.clone()
+        tampered[0] = tampered[0] ^ 0x01u8
+        let bad_ct: Result<Vec<u8>, Error> = try {
+            .Ok(dec.decrypt_with_ad(b"header", tampered.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert bad_ct == .Err(.DecryptionFailed)
+        assert dec.nonce() == 1u64
+
+        // Short ciphertext (< 16 bytes) must fail DecryptionFailed and leave dec.nonce() unchanged.
+        let short_ct: Result<Vec<u8>, Error> = try {
+            .Ok(dec.decrypt_with_ad(b"header", b"tiny")?)
+        } catch {
+            e => .Err(e)
+        }
+        assert short_ct == .Err(.DecryptionFailed)
+        assert dec.nonce() == 1u64
+
+        // Authentic ciphertext still succeeds because nonce was preserved.
+        let pt1: Vec<u8> = dec.decrypt_with_ad(b"header", ct1.view_of())?
+        assert pt1.view_of() == b"secret-msg"
+        assert dec.nonce() == 2u64
+
+        // Nonce boundary: MAX_NONCE - 1 works once, then MAX_NONCE fails NonceExhausted.
+        enc.set_nonce(MAX_NONCE - 1u64)
+        dec.set_nonce(MAX_NONCE - 1u64)
+        let last_ct: Vec<u8> = enc.encrypt_with_ad(b"edge", b"last")?
+        assert enc.nonce() == MAX_NONCE
+        let last_pt: Vec<u8> = dec.decrypt_with_ad(b"edge", last_ct.view_of())?
+        assert last_pt.view_of() == b"last"
+        assert dec.nonce() == MAX_NONCE
+
+        let exhausted_enc: Result<Vec<u8>, Error> = try {
+            .Ok(enc.encrypt_with_ad(b"edge", b"too-late")?)
+        } catch {
+            e => .Err(e)
+        }
+        assert exhausted_enc == .Err(.NonceExhausted)
+
+        let exhausted_dec: Result<Vec<u8>, Error> = try {
+            .Ok(dec.decrypt_with_ad(b"edge", last_ct.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert exhausted_dec == .Err(.NonceExhausted)
+    }
+}
+
+test "cipher_state: Noise Rekey matches ENCRYPT(k, MAX_NONCE, empty, zeros32)[0..32] and preserves nonce" {
+    let ciphers: [CipherChoice; 2] = [.ChaChaPoly, .AesGcm]
+    let key: [u8; 32] = [0x5cu8; 32]
+
+    for c in ciphers {
+        let a: CipherState = CipherState.with_key(c, key)
+        let b: CipherState = CipherState.with_key(c, key)
+        defer a.wipe()
+        defer b.wipe()
+
+        a.set_nonce(7u64)
+        b.set_nonce(7u64)
+
+        // Advance `a` via rekey(), and independently derive `expected_k` directly via aead_rekey_key.
+        a.rekey()?
+        assert a.nonce() == 7u64
+
+        let expected_k: [u8; 32] = aead_rekey_key(c, key)?
+        let manual: CipherState = CipherState.with_key(c, expected_k)
+        defer manual.wipe()
+        manual.set_nonce(7u64)
+
+        let ct: Vec<u8> = a.encrypt_with_ad(b"ad", b"post-rekey")?
+        let pt: Vec<u8> = manual.decrypt_with_ad(b"ad", ct.view_of())?
+        assert pt.view_of() == b"post-rekey"
+
+        // Pre-rekey CipherState must not decrypt post-rekey ciphertext.
+        let fail_old: Result<Vec<u8>, Error> = try {
+            .Ok(b.decrypt_with_ad(b"ad", ct.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        assert fail_old == .Err(.DecryptionFailed)
+
+        // After b rekeys too, b decrypts cleanly.
+        b.rekey()?
+        assert b.nonce() == 7u64
+        let pt_b: Vec<u8> = b.decrypt_with_ad(b"ad", ct.view_of())?
+        assert pt_b.view_of() == b"post-rekey"
+    }
+}
+
+test "cipher_state: MAX_MESSAGE_LEN boundaries and wiped-state rejection" {
+    let key: [u8; 32] = [0x22u8; 32]
+    let enc: CipherState = CipherState.with_key(.ChaChaPoly, key)
+    let dec: CipherState = CipherState.with_key(.ChaChaPoly, key)
+    defer enc.wipe()
+    defer dec.wipe()
+
+    // Keyed max plaintext is 65535 - 16 = 65519 bytes.
+    let max_plain: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN - TAG_LEN, 0xabu8)
+    let max_ct: Vec<u8> = enc.encrypt_with_ad(b"", max_plain.view_of())?
+    assert max_ct.len() == MAX_MESSAGE_LEN
+    let max_dec: Vec<u8> = dec.decrypt_with_ad(b"", max_ct.view_of())?
+    assert max_dec == max_plain
+
+    let too_big_plain: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN - TAG_LEN + 1u64, 0xabu8)
+    let err_enc: Result<Vec<u8>, Error> = try {
+        .Ok(enc.encrypt_with_ad(b"", too_big_plain.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert err_enc == .Err(.MessageTooLong)
+
+    let too_big_ct: Vec<u8> = Vec.filled(MAX_MESSAGE_LEN + 1u64, 0xabu8)
+    let err_dec: Result<Vec<u8>, Error> = try {
+        .Ok(dec.decrypt_with_ad(b"", too_big_ct.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert err_dec == .Err(.MessageTooLong)
+
+    // Unkeyed max plaintext is 65535 bytes.
+    let plain_cs: CipherState = CipherState.new(.AesGcm)
+    let ok_unkeyed: Vec<u8> = plain_cs.encrypt_with_ad(b"", max_ct.view_of())?
+    assert ok_unkeyed.len() == MAX_MESSAGE_LEN
+    let bad_unkeyed: Result<Vec<u8>, Error> = try {
+        .Ok(plain_cs.encrypt_with_ad(b"", too_big_ct.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_unkeyed == .Err(.MessageTooLong)
+
+    // Wiped CipherState fails closed.
+    enc.wipe()
+    assert enc.is_wiped()
+    assert !enc.has_key()
+    let wiped_enc: Result<Vec<u8>, Error> = try { .Ok(enc.encrypt_with_ad(b"", b"x")?) } catch { e => .Err(e) }
+    assert wiped_enc == .Err(.WipedState)
+    let wiped_dec: Result<Vec<u8>, Error> = try { .Ok(enc.decrypt_with_ad(b"", max_ct.view_of())?) } catch { e => .Err(e) }
+    assert wiped_dec == .Err(.WipedState)
+    let wiped_rekey: Result<bool, Error> = try { enc.rekey()?; .Ok(true) } catch { e => .Err(e) }
+    assert wiped_rekey == .Err(.WipedState)
+}
+
+test "cipher_state: zero-allocation hot path with pre-sized Bytes buffers" {
+    let key: [u8; 32] = [0x99u8; 32]
+    let enc: CipherState = CipherState.with_key(.ChaChaPoly, key)
+    let dec: CipherState = CipherState.with_key(.ChaChaPoly, key)
+    defer enc.wipe()
+    defer dec.wipe()
+
+    let ct_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let pt_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    zero_alloc_cipher_roundtrip(mut enc, mut dec, b"aad", b"zero-alloc-payload", mut ct_buf, mut pt_buf)?
+    assert pt_buf.view_of() == b"zero-alloc-payload"
+}

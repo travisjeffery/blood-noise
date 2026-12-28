@@ -1,0 +1,201 @@
+namespace noise;
+
+priv fn hex_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+priv fn hex_32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    let n: u64 = std.enc.hex_decode(s, mut out)?
+    assert n == 32u64
+    out
+}
+
+test "crypto: RFC 7748 §6.1 X25519 key derivation and shared secret" {
+    let alice_sk: [u8; 32] = hex_32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let alice_pk_exp: [u8; 32] = hex_32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?
+    let bob_sk: [u8; 32] = hex_32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+    let bob_pk_exp: [u8; 32] = hex_32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?
+    let shared_exp: [u8; 32] = hex_32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")?
+
+    let alice: KeyPair = KeyPair.from_private_bytes(alice_sk)
+    let bob: KeyPair = KeyPair.from_private_bytes(bob_sk)
+    defer alice.wipe()
+    defer bob.wipe()
+
+    let alice_pk: PublicKey = alice.public_key()?
+    let bob_pk: PublicKey = bob.public_key()?
+    assert alice_pk.to_bytes() == alice_pk_exp
+    assert bob_pk.to_bytes() == bob_pk_exp
+    assert std.text.show(alice_pk) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+
+    let sh_ab: [u8; 32] = alice.dh(bob_pk)?
+    let sh_ba: [u8; 32] = bob.dh(alice_pk)?
+    assert sh_ab == shared_exp
+    assert sh_ba == shared_exp
+}
+
+test "crypto: X25519 rejects low-order points with LowOrderPoint" {
+    let kp: KeyPair = KeyPair.from_private_bytes(
+        hex_32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    )
+    defer kp.wipe()
+
+    let low_order_hexes: [str; 5] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ]
+
+    for hx in low_order_hexes {
+        let bad_pk: PublicKey = PublicKey.from_bytes(hex_32(hx)?)
+        let r: Result<[u8; 32], Error> = try { .Ok(kp.dh(bad_pk)?) } catch { e => .Err(e) }
+        assert r == .Err(.LowOrderPoint)
+    }
+}
+
+test "crypto: KeyPair and Psk length validation, redaction, wiping, and Secret<T>" {
+    let bad_pk: Result<PublicKey, Error> = try { .Ok(PublicKey.from_slice(b"short")?) } catch { e => .Err(e) }
+    assert bad_pk == .Err(.InvalidKeyLength)
+
+    let bad_kp: Result<PublicKey, Error> = try {
+        let k: KeyPair = KeyPair.from_private_slice(b"short")?
+        .Ok(k.public_key()?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_kp == .Err(.InvalidKeyLength)
+
+    let bad_psk: Result<bool, Error> = try {
+        let p: Psk = Psk.from_slice(b"short")?
+        .Ok(p.is_wiped())
+    } catch {
+        e => .Err(e)
+    }
+    assert bad_psk == .Err(.InvalidKeyLength)
+
+    let sk: [u8; 32] = [0x42u8; 32]
+    let kp: KeyPair = KeyPair.from_private_slice(sk)?
+    assert std.text.show(kp) == "<REDACTED>"
+    assert !kp.is_wiped()
+    let pk: PublicKey = kp.public_key()?
+
+    kp.wipe()
+    assert kp.is_wiped()
+    let pk_after: Result<PublicKey, Error> = try { .Ok(kp.public_key()?) } catch { e => .Err(e) }
+    assert pk_after == .Err(.WipedState)
+    let dh_after: Result<[u8; 32], Error> = try { .Ok(kp.dh(pk)?) } catch { e => .Err(e) }
+    assert dh_after == .Err(.WipedState)
+
+    // Secret<KeyPair> and Secret<Psk> linear wrappers
+    let sec_kp: std.crypto.Secret<KeyPair> = std.crypto.Secret.new(KeyPair.from_private_bytes(sk))
+    let derived: Result<PublicKey, Error> = sec_kp.with_secret { k =>
+        try { .Ok(k.public_key()?) } catch { e => .Err(e) }
+    }
+    assert derived == .Ok(pk)
+    std.crypto.Secret.wipe(move sec_kp)
+
+    let psk: Psk = Psk.from_slice(sk)?
+    assert std.text.show(psk) == "<REDACTED>"
+    assert !psk.is_wiped()
+    let sec_psk: std.crypto.Secret<Psk> = std.crypto.Secret.new(move psk)
+    let sec_wiped: bool = sec_psk.with_secret { p => p.is_wiped() }
+    assert !sec_wiped
+    std.crypto.Secret.wipe(move sec_psk)
+}
+
+test "crypto: HASH vectors for SHA256, SHA512, BLAKE2s, and BLAKE2b" {
+    assert hash(.Sha256, b"abc") == hex_bytes("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+    assert hash(.Sha512, b"abc") == hex_bytes(
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    )?
+    // RFC 7693 Appendix A & B ("abc")
+    assert hash(.Blake2s, b"abc") == hex_bytes("508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982")?
+    assert hash(.Blake2b, b"abc") == hex_bytes(
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    )?
+}
+
+test "crypto: RFC 4231 HMAC-SHA256/SHA512 and HMAC-BLAKE2s/BLAKE2b (including long keys)" {
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    assert hmac_hash(.Sha256, b"Jefe", b"what do ya want for nothing?") == hex_bytes(
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    )?
+    assert hmac_hash(.Sha512, b"Jefe", b"what do ya want for nothing?") == hex_bytes(
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+    )?
+
+    // RFC 4231 Test Case 6: key = 131 bytes of 0xaa (> both 64-byte and 128-byte block sizes)
+    let long_key: [u8; 131] = [0xaau8; 131]
+    let tc6_data: [u8] = b"Test Using Larger Than Block-Size Key - Hash Key First"
+    assert hmac_hash(.Sha256, long_key, tc6_data) == hex_bytes(
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    )?
+    assert hmac_hash(.Sha512, long_key, tc6_data) == hex_bytes(
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+    )?
+
+    // Cross-check HMAC-BLAKE2s and HMAC-BLAKE2b directly against RFC 2104 definition for short and >BLOCKLEN keys.
+    let key_b2s_long: [u8; 70] = [0x5au8; 70]
+    let kh_s: Vec<u8> = hash(.Blake2s, key_b2s_long)
+    let mac_s_long: Vec<u8> = hmac_hash(.Blake2s, key_b2s_long, b"payload")
+    let mac_s_hashed: Vec<u8> = hmac_hash(.Blake2s, kh_s.view_of(), b"payload")
+    assert mac_s_long == mac_s_hashed
+    assert mac_s_long.len() == 32u64
+
+    let key_b2b_long: [u8; 135] = [0xa5u8; 135]
+    let kh_b: Vec<u8> = hash(.Blake2b, key_b2b_long)
+    let mac_b_long: Vec<u8> = hmac_hash(.Blake2b, key_b2b_long, b"payload")
+    let mac_b_hashed: Vec<u8> = hmac_hash(.Blake2b, kh_b.view_of(), b"payload")
+    assert mac_b_long == mac_b_hashed
+    assert mac_b_long.len() == 64u64
+}
+
+test "crypto: Noise HKDF-2 and HKDF-3 match Revision 34 §4.3 definition and validate length" {
+    let hashes: [HashChoice; 4] = [.Sha256, .Sha512, .Blake2s, .Blake2b]
+    for h in hashes {
+        let hlen: u64 = h.hash_len()
+        let ck: Vec<u8> = Vec.filled(hlen, 0x11u8)
+        let ikm: [u8] = b"input-key-material"
+
+        let (o1, o2) = hkdf2(h, ck.view_of(), ikm)?
+        let (t1, t2, t3) = hkdf3(h, ck.view_of(), ikm)?
+        assert o1 == t1
+        assert o2 == t2
+        assert t3.len() == hlen
+
+        // Verify exact §4.3 recurrence:
+        let temp_key: Vec<u8> = hmac_hash(h, ck.view_of(), ikm)
+        let exp1: Vec<u8> = hmac_hash(h, temp_key.view_of(), [0x01u8])
+        assert t1 == exp1
+
+        let m2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hlen + 1u64)
+        m2.push_bytes(t1.view_of())
+        m2.push_byte(0x02u8)
+        assert t2 == hmac_hash(h, temp_key.view_of(), m2.view_of())
+
+        let m3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hlen + 1u64)
+        m3.push_bytes(t2.view_of())
+        m3.push_byte(0x03u8)
+        assert t3 == hmac_hash(h, temp_key.view_of(), m3.view_of())
+
+        // Wrong chaining_key length must fail InvalidKeyLength.
+        let bad2: Result<u64, Error> = try {
+            let (a, _b) = hkdf2(h, b"short", ikm)?
+            .Ok(a.len())
+        } catch {
+            e => .Err(e)
+        }
+        assert bad2 == .Err(.InvalidKeyLength)
+
+        let bad3: Result<u64, Error> = try {
+            let (a, _b, _c) = hkdf3(h, b"short", ikm)?
+            .Ok(a.len())
+        } catch {
+            e => .Err(e)
+        }
+        assert bad3 == .Err(.InvalidKeyLength)
+    }
+}

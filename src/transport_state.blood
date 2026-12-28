@@ -1,0 +1,253 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Noise Protocol Framework (Revision 34 §5, §11.2–§11.4) `TransportState`.
+namespace noise;
+
+/// Post-handshake Noise transport session holding outgoing and incoming [[CipherState]]s and
+/// the final channel-binding handshake hash `h`.
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`.
+pub struct TransportState {
+    priv cipher: CipherChoice
+    priv send: CipherState
+    priv recv: CipherState
+    priv handshake_hash: [u8; 64]
+    priv hash_len: u64
+    priv is_initiator: bool
+    priv one_way: bool
+    priv wiped: bool
+}
+
+impl std.Show for TransportState {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for TransportState {}
+
+impl std.crypto.Wipe for TransportState {
+    fn wipe_in_place(mut x: Self) {
+        x.send.wipe()
+        x.recv.wipe()
+        std.mem.volatile_zero(mut x.handshake_hash)
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        TransportState {
+            cipher: .ChaChaPoly,
+            send: std.crypto.Wipe.wipe_blank(),
+            recv: std.crypto.Wipe.wipe_blank(),
+            handshake_hash: [0u8; 64],
+            hash_len: 32u64,
+            is_initiator: false,
+            one_way: false,
+            wiped: true,
+        }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        dst.cipher = src.cipher
+        dst.hash_len = src.hash_len
+        dst.is_initiator = src.is_initiator
+        dst.one_way = src.one_way
+        if !src.wiped {
+            std.crypto.Wipe.wipe_transfer(mut src.send, mut dst.send)
+            std.crypto.Wipe.wipe_transfer(mut src.recv, mut dst.recv)
+            std.crypto.Wipe.wipe_transfer(mut src.handshake_hash, mut dst.handshake_hash)
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Package-internal constructor called by [[HandshakeState.into_transport]].
+priv fn make_transport_state(
+    cipher: CipherChoice,
+    move send: CipherState,
+    move recv: CipherState,
+    handshake_hash: [u8; 64],
+    hash_len: u64,
+    is_initiator: bool,
+    one_way: bool,
+) -> TransportState {
+    TransportState {
+        cipher,
+        send: move send,
+        recv: move recv,
+        handshake_hash,
+        hash_len,
+        is_initiator,
+        one_way,
+        wiped: false,
+    }
+}
+
+/// Returns the AEAD cipher function of `t`.
+@inline
+pub fn TransportState.cipher(t: TransportState) -> CipherChoice {
+    t.cipher
+}
+
+/// Reports whether this side acted as the handshake initiator.
+@inline
+pub fn TransportState.is_initiator(t: TransportState) -> bool {
+    t.is_initiator
+}
+
+/// Reports whether this transport session came from a one-way handshake (`N`, `K`, `X`).
+@inline
+pub fn TransportState.is_one_way(t: TransportState) -> bool {
+    t.one_way
+}
+
+/// Reports whether outgoing transport encryption is permitted on `t`.
+@inline
+pub fn TransportState.can_write(t: TransportState) -> bool {
+    !t.wiped && (!t.one_way || t.is_initiator)
+}
+
+/// Reports whether incoming transport decryption is permitted on `t`.
+@inline
+pub fn TransportState.can_read(t: TransportState) -> bool {
+    !t.wiped && (!t.one_way || !t.is_initiator)
+}
+
+/// Volatile-zeroes `t`'s transport keys and handshake hash in place.
+pub fn TransportState.wipe(mut t: TransportState) {
+    std.crypto.Wipe.wipe_in_place(mut t)
+}
+
+/// Reports whether `t` has been wiped via [[TransportState.wipe]].
+@inline
+pub fn TransportState.is_wiped(t: TransportState) -> bool {
+    t.wiped
+}
+
+/// Returns a copy of the final `HASHLEN`-byte handshake hash `h` for channel binding (§11.2).
+///
+/// Fails [[Error.WipedState]] if `t` has been wiped.
+pub fn TransportState.handshake_hash(t: TransportState) -> Vec<u8> fails { Error } {
+    if t.wiped { fail .WipedState }
+    let out: Vec<u8> = Vec.filled(t.hash_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, t.hash_len)
+    let _ = std.slice.copy_bytes(mut dst, t.handshake_hash[0..t.hash_len])
+    out
+}
+
+/// Borrows the final `HASHLEN`-byte handshake hash `h` without heap allocation.
+@inline
+pub fn TransportState.handshake_hash_slice(t: TransportState) -> [u8] from { t } requires !t.wiped {
+    t.handshake_hash[0..t.hash_len]
+}
+
+/// Returns the next outgoing transport nonce `n`.
+@inline
+pub fn TransportState.sending_nonce(t: TransportState) -> u64 {
+    t.send.nonce()
+}
+
+/// Returns the next expected incoming transport nonce `n`.
+@inline
+pub fn TransportState.receiving_nonce(t: TransportState) -> u64 {
+    t.recv.nonce()
+}
+
+/// Sets the outgoing transport nonce `n` (for out-of-order transports, §11.4).
+///
+/// Fails [[Error.WipedState]] if wiped, or [[Error.OneWayTransport]] for a one-way responder.
+pub fn TransportState.set_sending_nonce(mut t: TransportState, nonce: u64) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && !t.is_initiator { fail .OneWayTransport }
+    t.send.set_nonce(nonce)
+}
+
+/// Sets the incoming transport nonce `n` (for out-of-order transports, §11.4).
+///
+/// Fails [[Error.WipedState]] if wiped, or [[Error.OneWayTransport]] for a one-way initiator.
+pub fn TransportState.set_receiving_nonce(mut t: TransportState, nonce: u64) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && t.is_initiator { fail .OneWayTransport }
+    t.recv.set_nonce(nonce)
+}
+
+/// Encrypts a transport `payload` (empty AD, Revision 34 §5) and appends ciphertext + tag to `out`.
+///
+/// Fails [[Error.WipedState]] if wiped, [[Error.OneWayTransport]] on a one-way responder,
+/// [[Error.NonceExhausted]] when `n == MAX_NONCE`, or [[Error.MessageTooLong]] when
+/// `payload.len() + 16 > 65535`.
+pub fn TransportState.write_message_into(
+    mut t: TransportState,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && !t.is_initiator { fail .OneWayTransport }
+    t.send.encrypt_with_ad_into(b"", payload, mut out)?
+}
+
+/// Encrypts a transport `payload` and returns the ciphertext + 16-byte tag as a `Vec<u8>`.
+pub fn TransportState.write_message(
+    mut t: TransportState,
+    payload: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap: u64 = if payload.len() <= MAX_MESSAGE_LEN - TAG_LEN {
+        payload.len() + TAG_LEN
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    t.write_message_into(payload, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Authenticates and decrypts a transport `message` (empty AD, §5) and appends plaintext to `out`.
+///
+/// Leaves the receiving nonce unchanged on [[Error.DecryptionFailed]] so the application may
+/// discard the packet or terminate the session (§5). Fails [[Error.WipedState]] if wiped,
+/// [[Error.OneWayTransport]] on a one-way initiator, [[Error.MessageTooLong]] if `> 65535` bytes,
+/// [[Error.MessageTooShort]] if `< 16` bytes, or [[Error.NonceExhausted]] when `n == MAX_NONCE`.
+pub fn TransportState.read_message_into(
+    mut t: TransportState,
+    message: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && t.is_initiator { fail .OneWayTransport }
+    if message.len() > MAX_MESSAGE_LEN { fail .MessageTooLong }
+    if message.len() < TAG_LEN { fail .MessageTooShort }
+    t.recv.decrypt_with_ad_into(b"", message, mut out)?
+}
+
+/// Authenticates and decrypts a transport `message`, returning the plaintext as a `Vec<u8>`.
+pub fn TransportState.read_message(
+    mut t: TransportState,
+    message: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap: u64 = if message.len() >= TAG_LEN && message.len() <= MAX_MESSAGE_LEN {
+        message.len() - TAG_LEN
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    t.read_message_into(message, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Rekeys the outgoing [[CipherState]] in place (Noise `Rekey()`, §11.3), leaving its nonce intact.
+pub fn TransportState.rekey_outgoing(mut t: TransportState) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && !t.is_initiator { fail .OneWayTransport }
+    t.send.rekey()?
+}
+
+/// Rekeys the incoming [[CipherState]] in place (Noise `Rekey()`, §11.3), leaving its nonce intact.
+pub fn TransportState.rekey_incoming(mut t: TransportState) fails { Error } {
+    if t.wiped { fail .WipedState }
+    if t.one_way && t.is_initiator { fail .OneWayTransport }
+    t.recv.rekey()?
+}

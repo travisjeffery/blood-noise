@@ -1,0 +1,11 @@
+/// `noise_examples`: runnable end-to-end showcase for `noise`.
+Package {
+    name: "noise_examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "noise_examples.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "noise", caps: [] }
+    ]
+}

@@ -1,0 +1,637 @@
+/// Property-based and exhaustive state-space verification tests powered by `pkg/verify`.
+namespace noise;
+
+priv fn draw_vec_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.uint_span(0u64, max_len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+priv fn draw_bytes32(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = t.draw<u8>()
+    }
+    // Ensure non-zero clamped scalar diversity (avoid degenerate all-zero keys in random keygen).
+    out[0] = out[0] | 0x01u8
+    out[31] = (out[31] & 0x7fu8) | 0x40u8
+    out
+}
+
+priv fn draw_base_pattern(mut t: std.Tape) -> BasePattern {
+    match t.uint_span(0u64, 14u64) {
+        0u64 => .N
+        1u64 => .K
+        2u64 => .X
+        3u64 => .NN
+        4u64 => .NK
+        5u64 => .NX
+        6u64 => .XN
+        7u64 => .XK
+        8u64 => .XX
+        9u64 => .KN
+        10u64 => .KK
+        11u64 => .KX
+        12u64 => .IN
+        13u64 => .IK
+        _ => .IX
+    }
+}
+
+priv fn draw_cipher(mut t: std.Tape) -> CipherChoice {
+    if t.draw<bool>() { .ChaChaPoly } else { .AesGcm }
+}
+
+priv fn draw_hash(mut t: std.Tape) -> HashChoice {
+    match t.uint_span(0u64, 3u64) {
+        0u64 => .Sha256
+        1u64 => .Sha512
+        2u64 => .Blake2s
+        _ => .Blake2b
+    }
+}
+
+test "verify property: ProtocolParams.new <-> ProtocolParams.parse roundtrips across generated combinations" {
+    verify.property(seed: 101u64, trials: 120u64) { mut t =>
+        let base: BasePattern = draw_base_pattern(mut t)
+        let cipher: CipherChoice = draw_cipher(mut t)
+        let hash_c: HashChoice = draw_hash(mut t)
+        let mods: Vec<PatternModifier> = []
+        if t.draw<bool>() { mods.push(.Fallback) }
+        if t.draw<bool>() { mods.push(.Psk0) }
+        if t.draw<bool>() { mods.push(.Psk1) }
+        if t.draw<bool>() { mods.push(.Psk2) }
+        if t.draw<bool>() { mods.push(.Psk3) }
+
+        let built_res: Result<ProtocolParams, Error> = try {
+            let pat: HandshakePattern = HandshakePattern.from_parts(base, mods.view_of())?
+            .Ok(ProtocolParams.new(move pat, .Curve25519, cipher, hash_c)?)
+        } catch {
+            e => .Err(e)
+        }
+        match built_res {
+            .Err(_) => true
+            .Ok(params) => {
+                let reparsed: Result<ProtocolParams, Error> = try {
+                    .Ok(ProtocolParams.parse(params.name())?)
+                } catch {
+                    e => .Err(e)
+                }
+                match reparsed {
+                    .Ok(p2) => p2 == params
+                    .Err(_) => false
+                }
+            }
+        }
+    }
+}
+
+test "verify property: ProtocolParams.parse never traps on arbitrary ASCII input" {
+    verify.property(seed: 202u64, trials: 200u64) { mut t =>
+        let n: u64 = t.uint_span(0u64, 96u64)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for _i in 0u64..n {
+            // Printable ASCII range 0x20..=0x7e
+            b.push_byte(t.uint_span(32u64, 126u64).to_u8())
+        }
+        let s: str = b.to_str() ?? ""
+        let res: Result<ProtocolParams, Error> = try { .Ok(ProtocolParams.parse(s)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(p) => p.name() == s
+            .Err(_) => true
+        }
+    }
+}
+
+test "verify property: CipherState roundtrip, tamper rejection, nonce preservation, and rekey" {
+    verify.property(seed: 303u64, trials: 120u64) { mut t =>
+        let cipher: CipherChoice = draw_cipher(mut t)
+        let key: [u8; 32] = draw_bytes32(mut t)
+        let start_nonce: u64 = t.uint_span(0u64, 1000u64)
+        let enc: CipherState = CipherState.with_key(cipher, key)
+        let dec: CipherState = CipherState.with_key(cipher, key)
+        defer enc.wipe()
+        defer dec.wipe()
+        enc.set_nonce(start_nonce)
+        dec.set_nonce(start_nonce)
+
+        let rekeys: u64 = t.uint_span(0u64, 2u64)
+        let ok: bool = true
+        for _r in 0u64..rekeys {
+            let r1: Result<bool, Error> = try { enc.rekey()?; dec.rekey()?; .Ok(true) } catch { e => .Err(e) }
+            if !(r1 is .Ok(true)) { ok = false }
+        }
+        if enc.nonce() != start_nonce || dec.nonce() != start_nonce { ok = false }
+
+        let msgs: u64 = t.uint_span(1u64, 4u64)
+        for m_idx in 0u64..msgs {
+            let ad: Vec<u8> = draw_vec_bytes(mut t, 48u64)
+            let pt: Vec<u8> = draw_vec_bytes(mut t, 96u64)
+            let ct_res: Result<Vec<u8>, Error> = try {
+                .Ok(enc.encrypt_with_ad(ad.view_of(), pt.view_of())?)
+            } catch {
+                e => .Err(e)
+            }
+            match ct_res {
+                .Err(_) => ok = false
+                .Ok(ct) => {
+                    // Single-bit flip must fail decryption and leave dec.nonce() unchanged.
+                    let flip_pos: u64 = t.uint_span(0u64, ct.len() - 1u64)
+                    let bad: Vec<u8> = ct.clone()
+                    bad[flip_pos] = bad[flip_pos] ^ (1u8 << t.uint_span(0u64, 7u64).to_u8())
+                    let n_before: u64 = dec.nonce()
+                    let bad_res: Result<Vec<u8>, Error> = try {
+                        .Ok(dec.decrypt_with_ad(ad.view_of(), bad.view_of())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if !(bad_res == .Err(.DecryptionFailed)) || dec.nonce() != n_before {
+                        ok = false
+                    }
+
+                    // Authentic ciphertext decrypts identically and increments nonce.
+                    let dec_res: Result<Vec<u8>, Error> = try {
+                        .Ok(dec.decrypt_with_ad(ad.view_of(), ct.view_of())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match dec_res {
+                        .Ok(got) => {
+                            if got != pt || dec.nonce() != start_nonce + m_idx + 1u64 { ok = false }
+                        }
+                        .Err(_) => ok = false
+                    }
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "verify property: all 15 fundamental patterns complete with matching hashes and transport" {
+    verify.property(seed: 404u64, trials: 60u64) { mut t =>
+        let base: BasePattern = draw_base_pattern(mut t)
+        let cipher: CipherChoice = draw_cipher(mut t)
+        let hash_c: HashChoice = draw_hash(mut t)
+        let prologue: Vec<u8> = draw_vec_bytes(mut t, 32u64)
+
+        let init_s: KeyPair = KeyPair.from_private_bytes(draw_bytes32(mut t))
+        let resp_s: KeyPair = KeyPair.from_private_bytes(draw_bytes32(mut t))
+        let init_e: KeyPair = KeyPair.from_private_bytes(draw_bytes32(mut t))
+        let resp_e: KeyPair = KeyPair.from_private_bytes(draw_bytes32(mut t))
+        defer init_s.wipe()
+        defer resp_s.wipe()
+
+        let run_res: Result<bool, Error> = try {
+            let pat_i: HandshakePattern = HandshakePattern.from_parts(base, [])?
+            let pat_r: HandshakePattern = HandshakePattern.from_parts(base, [])?
+            let params_i: ProtocolParams = ProtocolParams.new(move pat_i, .Curve25519, cipher, hash_c)?
+            let params_r: ProtocolParams = ProtocolParams.new(move pat_r, .Curve25519, cipher, hash_c)?
+
+            let init_needs_rs: bool = tokens_contain_s(params_i.pattern().responder_pre_messages())
+            let resp_needs_rs: bool = tokens_contain_s(params_r.pattern().initiator_pre_messages())
+
+            let ib: Builder = Builder.new(move params_i)
+                .with_prologue(prologue.view_of())
+                .with_local_static(init_s)
+                .with_local_ephemeral(move init_e)
+            if init_needs_rs {
+                ib = ib.with_remote_static(resp_s.public_key()?)
+            }
+
+            let rb: Builder = Builder.new(move params_r)
+                .with_prologue(prologue.view_of())
+                .with_local_static(resp_s)
+                .with_local_ephemeral(move resp_e)
+            if resp_needs_rs {
+                rb = rb.with_remote_static(init_s.public_key()?)
+            }
+
+            let init: HandshakeState = ib.build_initiator()?
+            let resp: HandshakeState = rb.build_responder()?
+            let count: u64 = init.params().pattern().message_count()
+            let one_way: bool = init.params().pattern().is_one_way()
+
+            for idx in 0u64..count {
+                let payload: Vec<u8> = draw_vec_bytes(mut t, 40u64)
+                if (idx % 2u64) == 0u64 {
+                    let wire: Vec<u8> = init.write_message(payload.view_of())?
+                    let got: Vec<u8> = resp.read_message(wire.view_of())?
+                    if got != payload { return false }
+                } else {
+                    let wire: Vec<u8> = resp.write_message(payload.view_of())?
+                    let got: Vec<u8> = init.read_message(wire.view_of())?
+                    if got != payload { return false }
+                }
+            }
+
+            let itx: TransportState = init.into_transport()?
+            let rtx: TransportState = resp.into_transport()?
+            defer itx.wipe()
+            defer rtx.wipe()
+
+            if itx.handshake_hash()? != rtx.handshake_hash()? { return false }
+
+            let tp1: Vec<u8> = draw_vec_bytes(mut t, 48u64)
+            let c1: Vec<u8> = itx.write_message(tp1.view_of())?
+            if rtx.read_message(c1.view_of())? != tp1 { return false }
+
+            if !one_way {
+                let tp2: Vec<u8> = draw_vec_bytes(mut t, 48u64)
+                let c2: Vec<u8> = rtx.write_message(tp2.view_of())?
+                if itx.read_message(c2.view_of())? != tp2 { return false }
+            }
+            .Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+        run_res == .Ok(true)
+    }
+}
+
+test "verify property: arbitrary bytes fed to handshake and transport readers never trap" {
+    verify.property(seed: 505u64, trials: 120u64) { mut t =>
+        let raw: Vec<u8> = draw_vec_bytes(mut t, 140u64)
+        let bob_s: KeyPair = KeyPair.from_private_bytes(draw_bytes32(mut t))
+        defer bob_s.wipe()
+
+        let ok_hs: Result<bool, Error> = try {
+            let bob: HandshakeState = Builder.from_name("Noise_IK_25519_ChaChaPoly_SHA256")?
+                .with_local_static(bob_s)
+                .build_responder()?
+            defer bob.wipe()
+            let _r: Result<Vec<u8>, Error> = try { .Ok(bob.read_message(raw.view_of())?) } catch { e => .Err(e) }
+            .Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+
+        let ok_tx: Result<bool, Error> = try {
+            let init: HandshakeState = Builder.from_name("Noise_NN_25519_AESGCM_SHA256")?
+                .with_local_ephemeral(KeyPair.from_private_bytes(draw_bytes32(mut t)))
+                .build_initiator()?
+            let resp: HandshakeState = Builder.from_name("Noise_NN_25519_AESGCM_SHA256")?
+                .with_local_ephemeral(KeyPair.from_private_bytes(draw_bytes32(mut t)))
+                .build_responder()?
+            let m1: Vec<u8> = init.write_message(b"")?
+            let _ = resp.read_message(m1.view_of())?
+            let m2: Vec<u8> = resp.write_message(b"")?
+            let _ = init.read_message(m2.view_of())?
+            let itx: TransportState = init.into_transport()?
+            let rtx: TransportState = resp.into_transport()?
+            defer itx.wipe()
+            defer rtx.wipe()
+            let _r: Result<Vec<u8>, Error> = try { .Ok(rtx.read_message(raw.view_of())?) } catch { e => .Err(e) }
+            .Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+
+        (ok_hs == .Ok(true)) && (ok_tx == .Ok(true))
+    }
+}
+
+// Exhaustive state-space model checking of the Noise XX handshake -> transport lifecycle.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SessionPhase {
+    HsStep0,
+    HsStep1,
+    HsStep2,
+    HsDone,
+    HsFailed,
+    Transport,
+    Wiped,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SessionState {
+    phase: SessionPhase
+    send_nonce: u8
+    recv_nonce: u8
+    rekeyed: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SessionAction {
+    SendM1,
+    RecvM2,
+    SendM3,
+    CorruptM2,
+    IntoTransport,
+    SendTransport,
+    RecvTransport,
+    Rekey,
+    Wipe,
+}
+
+@derive(Copy)
+priv struct SessionModel {}
+
+impl verify.Named<SessionAction> for SessionModel {
+    fn action_name(_m: SessionModel, a: SessionAction) -> str {
+        match a {
+            .SendM1 => "send_m1"
+            .RecvM2 => "recv_m2"
+            .SendM3 => "send_m3"
+            .CorruptM2 => "corrupt_m2"
+            .IntoTransport => "into_transport"
+            .SendTransport => "send_transport"
+            .RecvTransport => "recv_transport"
+            .Rekey => "rekey"
+            .Wipe => "wipe"
+        }
+    }
+}
+
+impl verify.Model<SessionState, SessionAction> for SessionModel {
+    fn init(_m: SessionModel, mut out: Vec<SessionState>) {
+        out.push(SessionState { phase: .HsStep0, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+    }
+
+    fn actions(_m: SessionModel, s: SessionState, mut out: Vec<SessionAction>) {
+        match s.phase {
+            .HsStep0 => {
+                out.push(.SendM1)
+                out.push(.Wipe)
+            }
+            .HsStep1 => {
+                out.push(.RecvM2)
+                out.push(.CorruptM2)
+                out.push(.Wipe)
+            }
+            .HsStep2 => {
+                out.push(.SendM3)
+                out.push(.Wipe)
+            }
+            .HsDone => {
+                out.push(.IntoTransport)
+                out.push(.Wipe)
+            }
+            .HsFailed => {
+                out.push(.Wipe)
+            }
+            .Transport => {
+                if s.send_nonce < 2u8 { out.push(.SendTransport) }
+                if s.recv_nonce < 2u8 { out.push(.RecvTransport) }
+                if !s.rekeyed { out.push(.Rekey) }
+                out.push(.Wipe)
+            }
+            .Wiped => ()
+        }
+    }
+
+    fn step(_m: SessionModel, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        match a {
+            .SendM1 => {
+                if s.phase is .HsStep0 {
+                    .Some(SessionState { phase: .HsStep1, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+            .RecvM2 => {
+                if s.phase is .HsStep1 {
+                    .Some(SessionState { phase: .HsStep2, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+            .CorruptM2 => {
+                if s.phase is .HsStep1 {
+                    .Some(SessionState { phase: .HsFailed, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+            .SendM3 => {
+                if s.phase is .HsStep2 {
+                    .Some(SessionState { phase: .HsDone, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+            .IntoTransport => {
+                if s.phase is .HsDone {
+                    .Some(SessionState { phase: .Transport, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+            .SendTransport => {
+                if s.phase is .Transport && s.send_nonce < 2u8 {
+                    .Some(SessionState { phase: .Transport, send_nonce: s.send_nonce + 1u8, recv_nonce: s.recv_nonce, rekeyed: s.rekeyed })
+                } else { .None }
+            }
+            .RecvTransport => {
+                if s.phase is .Transport && s.recv_nonce < 2u8 {
+                    .Some(SessionState { phase: .Transport, send_nonce: s.send_nonce, recv_nonce: s.recv_nonce + 1u8, rekeyed: s.rekeyed })
+                } else { .None }
+            }
+            .Rekey => {
+                if s.phase is .Transport && !s.rekeyed {
+                    .Some(SessionState { phase: .Transport, send_nonce: s.send_nonce, recv_nonce: s.recv_nonce, rekeyed: true })
+                } else { .None }
+            }
+            .Wipe => {
+                if !(s.phase is .Wiped) {
+                    .Some(SessionState { phase: .Wiped, send_nonce: 0u8, recv_nonce: 0u8, rekeyed: false })
+                } else { .None }
+            }
+        }
+    }
+
+    fn check(_m: SessionModel, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        // Nonces must be zero outside Transport, and rekeyed is only reachable in Transport.
+        if !(s.phase is .Transport) {
+            if s.send_nonce != 0u8 || s.recv_nonce != 0u8 {
+                broken.push(verify.FailureId.invariant("nonces", .Custom("nonzero_outside_transport")))
+            }
+            if s.rekeyed {
+                broken.push(verify.FailureId.invariant("rekey", .Custom("rekeyed_outside_transport")))
+            }
+        }
+    }
+}
+
+priv struct NoisePairSut {
+    alice_hs: HandshakeState
+    bob_hs: HandshakeState
+    alice_tx: TransportState
+    bob_tx: TransportState
+    phase: SessionPhase
+    rekeyed: bool
+}
+
+priv fn make_noise_pair_sut() -> NoisePairSut {
+    let sut: NoisePairSut = NoisePairSut {
+        alice_hs: std.crypto.Wipe.wipe_blank(),
+        bob_hs: std.crypto.Wipe.wipe_blank(),
+        alice_tx: std.crypto.Wipe.wipe_blank(),
+        bob_tx: std.crypto.Wipe.wipe_blank(),
+        phase: .Wiped,
+        rekeyed: false,
+    }
+    verify.Sut.reset(mut sut)
+    sut
+}
+
+impl verify.Sut<SessionState, SessionAction> for NoisePairSut {
+    fn reset(mut sut: NoisePairSut) {
+        sut.alice_hs.wipe()
+        sut.bob_hs.wipe()
+        sut.alice_tx.wipe()
+        sut.bob_tx.wipe()
+        let alice_s: KeyPair = KeyPair.from_private_bytes([0x11u8; 32])
+        let bob_s: KeyPair = KeyPair.from_private_bytes([0x22u8; 32])
+        defer alice_s.wipe()
+        defer bob_s.wipe()
+        let init_res: Result<HandshakeState, Error> = try {
+            .Ok(Builder.from_name("Noise_XX_25519_ChaChaPoly_SHA256")?
+                .with_local_static(alice_s)
+                .with_local_ephemeral(KeyPair.from_private_bytes([0x33u8; 32]))
+                .build_initiator()?)
+        } catch { e => .Err(e) }
+        let resp_res: Result<HandshakeState, Error> = try {
+            .Ok(Builder.from_name("Noise_XX_25519_ChaChaPoly_SHA256")?
+                .with_local_static(bob_s)
+                .with_local_ephemeral(KeyPair.from_private_bytes([0x44u8; 32]))
+                .build_responder()?)
+        } catch { e => .Err(e) }
+        match move init_res {
+            .Ok(h) => sut.alice_hs = move h
+            .Err(_) => ()
+        }
+        match move resp_res {
+            .Ok(h) => sut.bob_hs = move h
+            .Err(_) => ()
+        }
+        sut.phase = .HsStep0
+        sut.rekeyed = false
+    }
+
+    fn apply(mut sut: NoisePairSut, a: SessionAction) fails { verify.Refused } {
+        match a {
+            .SendM1 => {
+                if !(sut.phase is .HsStep0) { fail verify.Refused {} }
+                let ok: bool = try {
+                    let m1: Vec<u8> = sut.alice_hs.write_message(b"m1")?
+                    let p1: Vec<u8> = sut.bob_hs.read_message(m1.view_of())?
+                    p1.view_of() == b"m1"
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+                sut.phase = .HsStep1
+            }
+            .RecvM2 => {
+                if !(sut.phase is .HsStep1) { fail verify.Refused {} }
+                let ok: bool = try {
+                    let m2: Vec<u8> = sut.bob_hs.write_message(b"m2")?
+                    let p2: Vec<u8> = sut.alice_hs.read_message(m2.view_of())?
+                    p2.view_of() == b"m2"
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+                sut.phase = .HsStep2
+            }
+            .CorruptM2 => {
+                if !(sut.phase is .HsStep1) { fail verify.Refused {} }
+                let ok: bool = try {
+                    let m2: Vec<u8> = sut.bob_hs.write_message(b"m2")?
+                    m2[m2.len() - 1u64] = m2[m2.len() - 1u64] ^ 0x01u8
+                    let r: Result<Vec<u8>, Error> = try { .Ok(sut.alice_hs.read_message(m2.view_of())?) } catch { e => .Err(e) }
+                    (r == .Err(.DecryptionFailed)) && sut.alice_hs.is_failed()
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+                sut.phase = .HsFailed
+            }
+            .SendM3 => {
+                if !(sut.phase is .HsStep2) { fail verify.Refused {} }
+                let ok: bool = try {
+                    let m3: Vec<u8> = sut.alice_hs.write_message(b"m3")?
+                    let p3: Vec<u8> = sut.bob_hs.read_message(m3.view_of())?
+                    p3.view_of() == b"m3" && sut.alice_hs.is_handshake_finished() && sut.bob_hs.is_handshake_finished()
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+                sut.phase = .HsDone
+            }
+            .IntoTransport => {
+                if !(sut.phase is .HsDone) { fail verify.Refused {} }
+                let a_hs: HandshakeState = std.mem.replace(mut sut.alice_hs, std.crypto.Wipe.wipe_blank())
+                let b_hs: HandshakeState = std.mem.replace(mut sut.bob_hs, std.crypto.Wipe.wipe_blank())
+                let a_tx: Result<TransportState, Error> = try { .Ok(a_hs.into_transport()?) } catch { e => .Err(e) }
+                let b_tx: Result<TransportState, Error> = try { .Ok(b_hs.into_transport()?) } catch { e => .Err(e) }
+                match move a_tx {
+                    .Ok(t) => sut.alice_tx = move t
+                    .Err(_) => fail verify.Refused {}
+                }
+                match move b_tx {
+                    .Ok(t) => sut.bob_tx = move t
+                    .Err(_) => fail verify.Refused {}
+                }
+                sut.phase = .Transport
+            }
+            .SendTransport => {
+                if !(sut.phase is .Transport) || sut.alice_tx.sending_nonce() >= 2u64 { fail verify.Refused {} }
+                let ok: bool = try {
+                    let ct: Vec<u8> = sut.alice_tx.write_message(b"ping")?
+                    let pt: Vec<u8> = sut.bob_tx.read_message(ct.view_of())?
+                    pt.view_of() == b"ping"
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+            }
+            .RecvTransport => {
+                if !(sut.phase is .Transport) || sut.alice_tx.receiving_nonce() >= 2u64 { fail verify.Refused {} }
+                let ok: bool = try {
+                    let ct: Vec<u8> = sut.bob_tx.write_message(b"pong")?
+                    let pt: Vec<u8> = sut.alice_tx.read_message(ct.view_of())?
+                    pt.view_of() == b"pong"
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+            }
+            .Rekey => {
+                if !(sut.phase is .Transport) || sut.rekeyed { fail verify.Refused {} }
+                let ok: bool = try {
+                    sut.alice_tx.rekey_outgoing()?
+                    sut.bob_tx.rekey_incoming()?
+                    sut.bob_tx.rekey_outgoing()?
+                    sut.alice_tx.rekey_incoming()?
+                    true
+                } catch { _ => fail verify.Refused {} }
+                if !ok { fail verify.Refused {} }
+                sut.rekeyed = true
+            }
+            .Wipe => {
+                if sut.phase is .Wiped { fail verify.Refused {} }
+                sut.alice_hs.wipe()
+                sut.bob_hs.wipe()
+                sut.alice_tx.wipe()
+                sut.bob_tx.wipe()
+                sut.phase = .Wiped
+                sut.rekeyed = false
+            }
+        }
+    }
+
+    fn observe(sut: NoisePairSut) -> SessionState {
+        match sut.phase {
+            .Transport => SessionState {
+                phase: .Transport,
+                send_nonce: sut.alice_tx.sending_nonce().to_u8(),
+                recv_nonce: sut.alice_tx.receiving_nonce().to_u8(),
+                rekeyed: sut.rekeyed,
+            }
+            other => SessionState {
+                phase: other,
+                send_nonce: 0u8,
+                recv_nonce: 0u8,
+                rekeyed: false,
+            }
+        }
+    }
+}
+
+test "verify model: exhaustive Noise XX lifecycle exploration and live SUT conformance" {
+    let sp = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel {})
+    let space = sp.explore(.{ name: "noise_xx_lifecycle", deadlock: false })
+    assert space.states_len() == 24u64
+    let sut: NoisePairSut = make_noise_pair_sut()
+    defer {
+        sut.alice_hs.wipe()
+        sut.bob_hs.wipe()
+        sut.alice_tx.wipe()
+        sut.bob_tx.wipe()
+    }
+    sp.conform(space, mut sut, .{ name: "noise_xx_sut_conformance" })
+}

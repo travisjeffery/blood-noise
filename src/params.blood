@@ -1,0 +1,707 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Noise Protocol Framework (Revision 34 §7–§10) protocol name parsing, cryptographic algorithm
+/// selection, fundamental handshake pattern definitions, and pattern modifier expansion.
+namespace noise;
+
+/// Supported Noise Diffie-Hellman functions (Revision 34 §12.1).
+@derive(Copy, Eq, Show)
+pub enum DhChoice {
+    /// Curve25519 X25519 Diffie-Hellman (`25519`, `DHLEN = 32`).
+    Curve25519,
+}
+
+/// Returns `DHLEN` in bytes for `dh`.
+@inline
+pub fn DhChoice.dh_len(dh: DhChoice) -> u64 {
+    match dh {
+        .Curve25519 => DH_LEN
+    }
+}
+
+/// Returns the canonical Noise protocol name token for `dh`.
+@inline
+pub fn DhChoice.as_str(dh: DhChoice) -> str {
+    match dh {
+        .Curve25519 => "25519"
+    }
+}
+
+/// Supported Noise AEAD cipher functions (Revision 34 §12.3–§12.4).
+@derive(Copy, Eq, Show)
+pub enum CipherChoice {
+    /// RFC 7539 / RFC 8439 ChaCha20-Poly1305 with 4 zero bytes + 8-byte little-endian nonce.
+    ChaChaPoly,
+    /// NIST SP 800-38D AES-256-GCM with 4 zero bytes + 8-byte big-endian nonce.
+    AesGcm,
+}
+
+/// Returns the canonical Noise protocol name token for `cipher`.
+@inline
+pub fn CipherChoice.as_str(cipher: CipherChoice) -> str {
+    match cipher {
+        .ChaChaPoly => "ChaChaPoly"
+        .AesGcm => "AESGCM"
+    }
+}
+
+/// Supported Noise hash functions (Revision 34 §12.5–§12.8).
+@derive(Copy, Eq, Show)
+pub enum HashChoice {
+    /// FIPS 180-4 SHA-256 (`HASHLEN = 32`, `BLOCKLEN = 64`).
+    Sha256,
+    /// FIPS 180-4 SHA-512 (`HASHLEN = 64`, `BLOCKLEN = 128`).
+    Sha512,
+    /// RFC 7693 BLAKE2s with 32-byte digest (`HASHLEN = 32`, `BLOCKLEN = 64`).
+    Blake2s,
+    /// RFC 7693 BLAKE2b with 64-byte digest (`HASHLEN = 64`, `BLOCKLEN = 128`).
+    Blake2b,
+}
+
+/// Returns `HASHLEN` in bytes for `hash` (`32` or `64`).
+@inline
+pub fn HashChoice.hash_len(hash: HashChoice) -> u64 {
+    match hash {
+        .Sha256 | .Blake2s => 32u64
+        .Sha512 | .Blake2b => 64u64
+    }
+}
+
+/// Returns `BLOCKLEN` in bytes for `hash` (`64` or `128`).
+@inline
+pub fn HashChoice.block_len(hash: HashChoice) -> u64 {
+    match hash {
+        .Sha256 | .Blake2s => 64u64
+        .Sha512 | .Blake2b => 128u64
+    }
+}
+
+/// Returns the canonical Noise protocol name token for `hash`.
+@inline
+pub fn HashChoice.as_str(hash: HashChoice) -> str {
+    match hash {
+        .Sha256 => "SHA256"
+        .Sha512 => "SHA512"
+        .Blake2s => "BLAKE2s"
+        .Blake2b => "BLAKE2b"
+    }
+}
+
+/// The 15 Noise Revision 34 fundamental handshake patterns (3 one-way + 12 interactive).
+@derive(Copy, Eq, Show)
+pub enum BasePattern {
+    /// One-way: no sender static key, responder static key pre-known.
+    N,
+    /// One-way: both static keys pre-known.
+    K,
+    /// One-way: sender static key transmitted encrypted, responder static key pre-known.
+    X,
+    /// Interactive: no static keys.
+    NN,
+    /// Interactive: no initiator static key, responder static key pre-known.
+    NK,
+    /// Interactive: no initiator static key, responder static key transmitted.
+    NX,
+    /// Interactive: initiator static key transmitted in message 3, no responder static key.
+    XN,
+    /// Interactive: initiator static key transmitted in message 3, responder static key pre-known.
+    XK,
+    /// Interactive: mutual authentication, both static keys transmitted.
+    XX,
+    /// Interactive: initiator static key pre-known, no responder static key.
+    KN,
+    /// Interactive: both static keys pre-known.
+    KK,
+    /// Interactive: initiator static key pre-known, responder static key transmitted.
+    KX,
+    /// Interactive: initiator static key transmitted immediately in message 1, no responder static.
+    IN,
+    /// Interactive: initiator static key transmitted immediately in message 1, responder static pre-known.
+    IK,
+    /// Interactive: initiator static key transmitted immediately in message 1, responder static transmitted.
+    IX,
+}
+
+/// Reports whether `pattern` is a one-way handshake pattern (`N`, `K`, or `X`).
+@inline
+pub fn BasePattern.is_one_way(pattern: BasePattern) -> bool {
+    pattern is .N | .K | .X
+}
+
+/// Returns the canonical uppercase Noise name of `pattern`.
+pub fn BasePattern.as_str(pattern: BasePattern) -> str {
+    match pattern {
+        .N => "N"
+        .K => "K"
+        .X => "X"
+        .NN => "NN"
+        .NK => "NK"
+        .NX => "NX"
+        .XN => "XN"
+        .XK => "XK"
+        .XX => "XX"
+        .KN => "KN"
+        .KK => "KK"
+        .KX => "KX"
+        .IN => "IN"
+        .IK => "IK"
+        .IX => "IX"
+    }
+}
+
+/// Pattern modifiers defined in Noise Revision 34 §9.4 and §10.2.
+@derive(Copy, Eq, Show)
+pub enum PatternModifier {
+    /// Converts Alice's first message (`e`, `s`, or `e, s`) into a pre-message and swaps roles.
+    Fallback,
+    /// Places a `"psk"` token at the start of handshake message 1.
+    Psk0,
+    /// Places a `"psk"` token at the end of handshake message 1.
+    Psk1,
+    /// Places a `"psk"` token at the end of handshake message 2.
+    Psk2,
+    /// Places a `"psk"` token at the end of handshake message 3.
+    Psk3,
+}
+
+/// Returns the canonical lowercase Noise modifier name for `modifier`.
+pub fn PatternModifier.as_str(modifier: PatternModifier) -> str {
+    match modifier {
+        .Fallback => "fallback"
+        .Psk0 => "psk0"
+        .Psk1 => "psk1"
+        .Psk2 => "psk2"
+        .Psk3 => "psk3"
+    }
+}
+
+/// Individual Noise handshake message or pre-message token (Revision 34 §5.3, §9.2).
+@derive(Copy, Eq, Show)
+pub enum Token {
+    /// Ephemeral public key transmission (`"e"`).
+    E,
+    /// Static public key transmission (`"s"`).
+    S,
+    /// Diffie-Hellman between local and remote ephemeral keys (`"ee"`).
+    Ee,
+    /// Diffie-Hellman between initiator ephemeral and responder static keys (`"es"`).
+    Es,
+    /// Diffie-Hellman between initiator static and responder ephemeral keys (`"se"`).
+    Se,
+    /// Diffie-Hellman between local and remote static keys (`"ss"`).
+    Ss,
+    /// Pre-shared symmetric key mixing (`"psk"`).
+    Psk,
+}
+
+/// A validated, expanded Noise handshake pattern (base pattern plus modifiers, pre-messages,
+/// and canonical message token lists).
+@derive(Eq)
+pub struct HandshakePattern {
+    priv base: BasePattern
+    priv modifiers: Vec<PatternModifier>
+    priv initiator_pre: Vec<Token>
+    priv responder_pre: Vec<Token>
+    priv messages: Vec<Vec<Token>>
+    priv one_way: bool
+    priv has_psk: bool
+    priv is_fallback: bool
+    priv psk_count: u64
+}
+
+impl std.Show for HandshakePattern {
+    fn show(p: Self, mut s: str) {
+        s.push(p.to_str())
+    }
+}
+
+/// Returns the base fundamental pattern of `p`.
+@inline
+pub fn HandshakePattern.base(p: HandshakePattern) -> BasePattern { p.base }
+
+/// Returns the slice of pattern modifiers applied to `p`.
+@inline
+pub fn HandshakePattern.modifiers(p: HandshakePattern) -> [PatternModifier] from { p } {
+    p.modifiers.view_of()
+}
+
+/// Reports whether `p` is a one-way handshake pattern (`N`, `K`, or `X`).
+@inline
+pub fn HandshakePattern.is_one_way(p: HandshakePattern) -> bool { p.one_way }
+
+/// Reports whether `p` uses at least one `"psk"` modifier.
+@inline
+pub fn HandshakePattern.is_psk(p: HandshakePattern) -> bool { p.has_psk }
+
+/// Reports whether `p` uses the `"fallback"` modifier.
+@inline
+pub fn HandshakePattern.is_fallback(p: HandshakePattern) -> bool { p.is_fallback }
+
+/// Returns the number of `"psk"` tokens in `p`.
+@inline
+pub fn HandshakePattern.psk_count(p: HandshakePattern) -> u64 { p.psk_count }
+
+/// Returns the number of handshake messages in `p`.
+@inline
+pub fn HandshakePattern.message_count(p: HandshakePattern) -> u64 { p.messages.len() }
+
+/// Returns the initiator's pre-message tokens (`-> ...`) in canonical form.
+@inline
+pub fn HandshakePattern.initiator_pre_messages(p: HandshakePattern) -> [Token] from { p } {
+    p.initiator_pre.view_of()
+}
+
+/// Returns the responder's pre-message tokens (`<- ...`) in canonical form.
+@inline
+pub fn HandshakePattern.responder_pre_messages(p: HandshakePattern) -> [Token] from { p } {
+    p.responder_pre.view_of()
+}
+
+/// Returns the token sequence for handshake message `index`, or `.None` if out of range.
+@inline
+pub fn HandshakePattern.message_tokens(p: HandshakePattern, index: u64) -> Option<[Token]> from { p } {
+    if index >= p.messages.len() { return .None }
+    .Some(p.messages[index].view_of())
+}
+
+/// Formats `p` as its canonical Noise handshake pattern section (e.g. `"XX"`, `"IKpsk2"`,
+/// `"XXfallback+psk0"`).
+pub fn HandshakePattern.to_str(p: HandshakePattern) -> str {
+    let out: str = p.base.as_str()
+    for i in 0u64..p.modifiers.len() {
+        if i > 0u64 { out.push("+") }
+        out.push(p.modifiers[i].as_str())
+    }
+    out
+}
+
+/// Canonical sort rank of a modifier (`fallback < psk0 < psk1 < psk2 < psk3`), matching Noise §8.1.
+priv fn modifier_rank(m: PatternModifier) -> u64 {
+    match m {
+        .Fallback => 0u64
+        .Psk0 => 1u64
+        .Psk1 => 2u64
+        .Psk2 => 3u64
+        .Psk3 => 4u64
+    }
+}
+
+/// Parses a base pattern name (`N`, `K`, `X`, `NN`, ..., `IX`).
+priv fn parse_base_pattern(name: str) -> BasePattern fails { Error } {
+    match name {
+        "N" => .N
+        "K" => .K
+        "X" => .X
+        "NN" => .NN
+        "NK" => .NK
+        "NX" => .NX
+        "XN" => .XN
+        "XK" => .XK
+        "XX" => .XX
+        "KN" => .KN
+        "KK" => .KK
+        "KX" => .KX
+        "IN" => .IN
+        "IK" => .IK
+        "IX" => .IX
+        _ => fail .UnsupportedPattern
+    }
+}
+
+/// Parses a single lowercase pattern modifier token.
+priv fn parse_modifier(name: str) -> PatternModifier fails { Error } {
+    match name {
+        "fallback" => .Fallback
+        "psk0" => .Psk0
+        "psk1" => .Psk1
+        "psk2" => .Psk2
+        "psk3" => .Psk3
+        _ => fail .UnsupportedModifier
+    }
+}
+
+/// Returns `(initiator_pre, responder_pre, messages)` for an unmodified fundamental pattern.
+priv fn base_pattern_spec(base: BasePattern) -> (Vec<Token>, Vec<Token>, Vec<Vec<Token>>) {
+    match base {
+        .N => ([], [.S], [[.E, .Es]])
+        .K => ([.S], [.S], [[.E, .Es, .Ss]])
+        .X => ([], [.S], [[.E, .Es, .S, .Ss]])
+        .NN => ([], [], [[.E], [.E, .Ee]])
+        .NK => ([], [.S], [[.E, .Es], [.E, .Ee]])
+        .NX => ([], [], [[.E], [.E, .Ee, .S, .Es]])
+        .XN => ([], [], [[.E], [.E, .Ee], [.S, .Se]])
+        .XK => ([], [.S], [[.E, .Es], [.E, .Ee], [.S, .Se]])
+        .XX => ([], [], [[.E], [.E, .Ee, .S, .Es], [.S, .Se]])
+        .KN => ([.S], [], [[.E], [.E, .Ee, .Se]])
+        .KK => ([.S], [.S], [[.E, .Es, .Ss], [.E, .Ee, .Se]])
+        .KX => ([.S], [], [[.E], [.E, .Ee, .Se, .S, .Es]])
+        .IN => ([], [], [[.E, .S], [.E, .Ee, .Se]])
+        .IK => ([], [.S], [[.E, .Es, .S, .Ss], [.E, .Ee, .Se]])
+        .IX => ([], [], [[.E, .S], [.E, .Ee, .Se, .S, .Es]])
+    }
+}
+
+/// Checks whether `tokens` is a valid fallback-convertible first message (`e`, `s`, or `e, s`).
+priv fn is_fallback_premessage_eligible(tokens: [Token]) -> bool {
+    if tokens.len() == 1u64 {
+        return tokens[0] is .E | .S
+    }
+    if tokens.len() == 2u64 {
+        return (tokens[0] is .E) && (tokens[1] is .S)
+    }
+    false
+}
+
+/// Swaps `es <-> se` when converting a Bob-initiated fallback pattern to canonical form (§7.2, §10.2).
+priv fn flip_dh_token(tok: Token) -> Token {
+    match tok {
+        .Es => .Se
+        .Se => .Es
+        other => other
+    }
+}
+
+/// Reports whether `tokens` contains `Token.E`.
+priv fn tokens_contain_e(tokens: [Token]) -> bool {
+    for i in 0u64..tokens.len() {
+        if tokens[i] is .E { return true }
+    }
+    false
+}
+
+/// Validates Noise Revision 34 §9.3 PSK validity rules over the expanded pattern.
+priv fn validate_psk_rules(
+    init_pre: [Token],
+    resp_pre: [Token],
+    messages: [Vec<Token>],
+    one_way: bool,
+    has_psk: bool,
+) fails { Error } {
+    if !has_psk { return }
+    let init_sent_e: bool = tokens_contain_e(init_pre)
+    let resp_sent_e: bool = tokens_contain_e(resp_pre)
+    let seen_psk: bool = false
+    let has_key: bool = init_sent_e || resp_sent_e
+
+    for msg_idx in 0u64..messages.len() {
+        let is_init_turn: bool = (msg_idx % 2u64) == 0u64
+        let toks: [Token] = messages[msg_idx].view_of()
+        for t_idx in 0u64..toks.len() {
+            match toks[t_idx] {
+                .E => {
+                    if is_init_turn { init_sent_e = true } else { resp_sent_e = true }
+                    has_key = true
+                }
+                .Psk => {
+                    seen_psk = true
+                    has_key = true
+                }
+                .S => {
+                    let sender_sent_e: bool = if is_init_turn { init_sent_e } else { resp_sent_e }
+                    if has_key && seen_psk && !sender_sent_e { fail .InvalidPatternModifiers }
+                }
+                .Ee | .Es | .Se | .Ss => {
+                    has_key = true
+                }
+            }
+        }
+        let sender_sent_e: bool = if is_init_turn { init_sent_e } else { resp_sent_e }
+        if has_key && seen_psk && !sender_sent_e { fail .InvalidPatternModifiers }
+    }
+
+    if seen_psk {
+        if !init_sent_e { fail .InvalidPatternModifiers }
+        if !one_way && !resp_sent_e { fail .InvalidPatternModifiers }
+    }
+}
+
+/// Constructs and validates a [[HandshakePattern]] from a [[BasePattern]] and modifier list.
+///
+/// Modifiers must be unique, in canonical §8.1 order (`fallback`, `psk0`, `psk1`, `psk2`, `psk3`),
+/// applicable to the base pattern, and compliant with Revision 34 §9.3 PSK validity rules.
+pub fn HandshakePattern.from_parts(base: BasePattern, modifiers: [PatternModifier]) -> HandshakePattern fails { Error } {
+    let (init_pre, resp_pre, messages) = base_pattern_spec(base)
+    let mod_vec: Vec<PatternModifier> = Vec.with_capacity<PatternModifier>(modifiers.len())
+    let one_way: bool = base.is_one_way()
+    let has_psk: bool = false
+    let is_fallback: bool = false
+    let psk_count: u64 = 0u64
+
+    let has_prev: bool = false
+    let prev_rank: u64 = 0u64
+    for i in 0u64..modifiers.len() {
+        let m: PatternModifier = modifiers[i]
+        let rank: u64 = modifier_rank(m)
+        if has_prev && rank <= prev_rank { fail .InvalidPatternModifiers }
+        has_prev = true
+        prev_rank = rank
+        mod_vec.push(m)
+
+        match m {
+            .Fallback => {
+                if messages.len() < 2u64 { fail .InvalidPatternModifiers }
+                if !is_fallback_premessage_eligible(messages[0].view_of()) {
+                    fail .InvalidPatternModifiers
+                }
+                // Convert Alice's first message to responder's pre-message and swap roles (§10.2).
+                let new_init_pre: Vec<Token> = move resp_pre
+                let new_resp_pre: Vec<Token> = move init_pre
+                let first_msg: [Token] = messages[0].view_of()
+                for k in 0u64..first_msg.len() {
+                    new_resp_pre.push(first_msg[k])
+                }
+                let new_messages: Vec<Vec<Token>> = Vec.with_capacity<Vec<Token>>(messages.len() - 1u64)
+                for m_idx in 1u64..messages.len() {
+                    let src: [Token] = messages[m_idx].view_of()
+                    let flipped: Vec<Token> = Vec.with_capacity<Token>(src.len())
+                    for k in 0u64..src.len() {
+                        flipped.push(flip_dh_token(src[k]))
+                    }
+                    new_messages.push(move flipped)
+                }
+                init_pre = move new_init_pre
+                resp_pre = move new_resp_pre
+                messages = move new_messages
+                is_fallback = true
+            }
+            .Psk0 => {
+                if messages.is_empty() { fail .InvalidPatternModifiers }
+                let old0: [Token] = messages[0].view_of()
+                let updated: Vec<Token> = Vec.with_capacity<Token>(old0.len() + 1u64)
+                updated.push(.Psk)
+                for k in 0u64..old0.len() { updated.push(old0[k]) }
+                let _ = std.mem.replace(mut messages[0], move updated)
+                has_psk = true
+                psk_count += 1u64
+            }
+            .Psk1 => {
+                if messages.len() < 1u64 { fail .InvalidPatternModifiers }
+                messages[0].push(.Psk)
+                has_psk = true
+                psk_count += 1u64
+            }
+            .Psk2 => {
+                if messages.len() < 2u64 { fail .InvalidPatternModifiers }
+                messages[1].push(.Psk)
+                has_psk = true
+                psk_count += 1u64
+            }
+            .Psk3 => {
+                if messages.len() < 3u64 { fail .InvalidPatternModifiers }
+                messages[2].push(.Psk)
+                has_psk = true
+                psk_count += 1u64
+            }
+        }
+    }
+
+    validate_psk_rules(init_pre.view_of(), resp_pre.view_of(), messages.view_of(), one_way, has_psk)?
+
+    HandshakePattern {
+        base,
+        modifiers: move mod_vec,
+        initiator_pre: move init_pre,
+        responder_pre: move resp_pre,
+        messages: move messages,
+        one_way,
+        has_psk,
+        is_fallback,
+        psk_count,
+    }
+}
+
+/// Checks whether ASCII byte `b` is an uppercase letter or digit (valid base pattern character).
+@inline
+priv fn is_base_pattern_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Checks whether ASCII byte `b` is a lowercase letter or digit (valid modifier character).
+@inline
+priv fn is_modifier_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Parses a Noise handshake pattern section such as `"XX"`, `"IKpsk2"`, `"XXfallback+psk0"`,
+/// or `"XXpsk0+psk3"`.
+pub fn HandshakePattern.parse(section: str) -> HandshakePattern fails { Error } {
+    let raw: [u8] = section
+    let n: u64 = raw.len()
+    if n == 0u64 { fail .InvalidProtocolName }
+
+    // §8.1: base pattern starts with uppercase ASCII letters/digits; modifiers start with lowercase letter.
+    let split_at: u64 = 0u64
+    while split_at < n && is_base_pattern_byte(raw[split_at]) {
+        split_at += 1u64
+    }
+    if split_at == 0u64 { fail .InvalidProtocolName }
+
+    let base_view: view str = section[0..split_at]
+    let base: BasePattern = parse_base_pattern(base_view)?
+    if split_at == n {
+        return HandshakePattern.from_parts(base, [])?
+    }
+
+    // First modifier must begin with a lowercase ASCII letter (no leading `+`).
+    if raw[split_at] < 'a' || raw[split_at] > 'z' { fail .InvalidProtocolName }
+
+    let mods: Vec<PatternModifier> = []
+    let pos: u64 = split_at
+    while pos < n {
+        let start: u64 = pos
+        if raw[start] < 'a' || raw[start] > 'z' { fail .InvalidProtocolName }
+        while pos < n && raw[pos] != '+' {
+            if !is_modifier_byte(raw[pos]) { fail .InvalidProtocolName }
+            pos += 1u64
+        }
+        let mod_view: view str = section[start..pos]
+        mods.push(parse_modifier(mod_view)?)
+        if pos < n {
+            // Skip `+`, which must be followed by another modifier.
+            pos += 1u64
+            if pos >= n { fail .InvalidProtocolName }
+        }
+    }
+
+    HandshakePattern.from_parts(base, mods.view_of())?
+}
+
+/// Validated Noise protocol parameters parsed from `Noise_<pattern>_<dh>_<cipher>_<hash>`.
+@derive(Eq)
+pub struct ProtocolParams {
+    priv name: str
+    priv pattern: HandshakePattern
+    priv dh: DhChoice
+    priv cipher: CipherChoice
+    priv hash: HashChoice
+}
+
+impl std.Show for ProtocolParams {
+    fn show(p: Self, mut s: str) {
+        s.push(p.name)
+    }
+}
+
+/// Returns the canonical ASCII protocol name string (e.g. `"Noise_XX_25519_ChaChaPoly_SHA256"`).
+@inline
+pub fn ProtocolParams.name(p: ProtocolParams) -> str { p.name.clone() }
+
+/// Borrows the canonical ASCII protocol name string without allocating.
+@inline
+pub fn ProtocolParams.name_view(p: ProtocolParams) -> view str from { p } { p.name }
+
+/// Borrows the expanded [[HandshakePattern]] of `p`.
+@inline
+pub fn ProtocolParams.pattern(p: ProtocolParams) -> view HandshakePattern from { p } { p.pattern }
+
+/// Returns the selected [[DhChoice]] of `p`.
+@inline
+pub fn ProtocolParams.dh(p: ProtocolParams) -> DhChoice { p.dh }
+
+/// Returns the selected [[CipherChoice]] of `p`.
+@inline
+pub fn ProtocolParams.cipher(p: ProtocolParams) -> CipherChoice { p.cipher }
+
+/// Returns the selected [[HashChoice]] of `p`.
+@inline
+pub fn ProtocolParams.hash(p: ProtocolParams) -> HashChoice { p.hash }
+
+/// Constructs a [[ProtocolParams]] from its components and builds its canonical protocol name.
+/// Fails [[Error.InvalidProtocolName]] if the formatted name exceeds 255 bytes.
+pub fn ProtocolParams.new(
+    move pattern: HandshakePattern,
+    dh: DhChoice,
+    cipher: CipherChoice,
+    hash: HashChoice,
+) -> ProtocolParams fails { Error } {
+    let pat_str: str = pattern.to_str()
+    let dh_str: str = dh.as_str()
+    let cipher_str: str = cipher.as_str()
+    let hash_str: str = hash.as_str()
+    let name: str = "Noise_${pat_str}_${dh_str}_${cipher_str}_${hash_str}"
+    if name.len() > MAX_PROTOCOL_NAME_LEN { fail .InvalidProtocolName }
+    ProtocolParams { name, pattern: move pattern, dh, cipher, hash }
+}
+
+/// Parses a Noise Revision 34 protocol name (`Noise_<pattern>_<dh>_<cipher>_<hash>`).
+///
+/// Validates the 255-byte length limit, exact 5-section structure, supported DH (`25519`),
+/// cipher (`ChaChaPoly`, `AESGCM`), hash (`SHA256`, `SHA512`, `BLAKE2s`, `BLAKE2b`), fundamental
+/// pattern, and pattern modifiers.
+pub fn ProtocolParams.parse(protocol_name: str) -> ProtocolParams fails { Error } {
+    let raw: [u8] = protocol_name
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_PROTOCOL_NAME_LEN { fail .InvalidProtocolName }
+
+    // Locate exactly 4 underscores separating the 5 required sections.
+    let underscores: [u64; 4] = [0u64; 4]
+    let found: u64 = 0u64
+    for i in 0u64..n {
+        if raw[i] == '_' {
+            if found >= 4u64 { fail .InvalidProtocolName }
+            underscores[found] = i
+            found += 1u64
+        }
+    }
+    if found != 4u64 { fail .InvalidProtocolName }
+
+    let prefix: view str = protocol_name[0..underscores[0]]
+    if prefix != "Noise" { fail .InvalidProtocolName }
+
+    let pat_sec: view str = protocol_name[(underscores[0] + 1u64)..underscores[1]]
+    let dh_sec: view str = protocol_name[(underscores[1] + 1u64)..underscores[2]]
+    let cipher_sec: view str = protocol_name[(underscores[2] + 1u64)..underscores[3]]
+    let hash_sec: view str = protocol_name[(underscores[3] + 1u64)..n]
+
+    if pat_sec.is_empty() || dh_sec.is_empty() || cipher_sec.is_empty() || hash_sec.is_empty() {
+        fail .InvalidProtocolName
+    }
+
+    let pattern: HandshakePattern = HandshakePattern.parse(pat_sec)?
+    let dh: DhChoice = match dh_sec {
+        "25519" => .Curve25519
+        _ => fail .UnsupportedDh
+    }
+    let cipher: CipherChoice = match cipher_sec {
+        "ChaChaPoly" => .ChaChaPoly
+        "AESGCM" => .AesGcm
+        _ => fail .UnsupportedCipher
+    }
+    let hash: HashChoice = match hash_sec {
+        "SHA256" => .Sha256
+        "SHA512" => .Sha512
+        "BLAKE2s" => .Blake2s
+        "BLAKE2b" => .Blake2b
+        _ => fail .UnsupportedHash
+    }
+
+    ProtocolParams {
+        name: protocol_name.clone(),
+        pattern: move pattern,
+        dh,
+        cipher,
+        hash,
+    }
+}
+
+/// Package-internal zero-allocation placeholder [[ProtocolParams]] for `Wipe.wipe_blank`.
+priv fn blank_protocol_params() -> ProtocolParams {
+    ProtocolParams {
+        name: "",
+        pattern: HandshakePattern {
+            base: .NN,
+            modifiers: [],
+            initiator_pre: [],
+            responder_pre: [],
+            messages: [],
+            one_way: false,
+            has_psk: false,
+            is_fallback: false,
+            psk_count: 0u64,
+        },
+        dh: .Curve25519,
+        cipher: .ChaChaPoly,
+        hash: .Sha256,
+    }
+}

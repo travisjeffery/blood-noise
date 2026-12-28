@@ -1,0 +1,554 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Noise Protocol Framework (Revision 34 §4, §12) cryptographic primitives built on `std.crypto`:
+/// X25519 (`25519`), ChaCha20-Poly1305 (`ChaChaPoly`), AES-256-GCM (`AESGCM`),
+/// SHA-256 / SHA-512 / BLAKE2s / BLAKE2b, RFC 2104 HMAC-HASH, and Noise HKDF.
+namespace noise;
+
+/// A 32-byte X25519 Diffie-Hellman public key (`25519`).
+@derive(Copy, Eq)
+pub struct PublicKey {
+    priv bytes: [u8; 32]
+}
+
+impl std.Show for PublicKey {
+    fn show(pk: Self, mut s: str) {
+        s.push(std.enc.hex_str(pk.bytes))
+    }
+}
+
+/// Constructs a [[PublicKey]] from a 32-byte array.
+@inline
+pub fn PublicKey.from_bytes(bytes: [u8; 32]) -> PublicKey {
+    PublicKey { bytes }
+}
+
+/// Constructs a [[PublicKey]] from a 32-byte slice, failing [[Error.InvalidKeyLength]] otherwise.
+pub fn PublicKey.from_slice(bytes: [u8]) -> PublicKey fails { Error } {
+    if bytes.len() != DH_LEN { fail .InvalidKeyLength }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    PublicKey { bytes: out }
+}
+
+/// Returns the raw 32-byte public key bytes.
+@inline
+pub fn PublicKey.to_bytes(pk: PublicKey) -> [u8; 32] {
+    pk.bytes
+}
+
+/// An X25519 Diffie-Hellman key pair (`private_key`, `public_key`).
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`, so callers can call [[KeyPair.wipe]]
+/// directly or guard it inside a linear `std.crypto.Secret<KeyPair>`.
+pub struct KeyPair {
+    priv private_key: [u8; 32]
+    priv public_key: [u8; 32]
+    priv wiped: bool
+}
+
+impl std.Show for KeyPair {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for KeyPair {}
+
+impl std.crypto.Wipe for KeyPair {
+    fn wipe_in_place(mut x: Self) {
+        std.mem.volatile_zero(mut x.private_key)
+        std.mem.volatile_zero(mut x.public_key)
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        KeyPair {
+            private_key: [0u8; 32],
+            public_key: [0u8; 32],
+            wiped: true,
+        }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        if !src.wiped {
+            std.crypto.Wipe.wipe_transfer(mut src.private_key, mut dst.private_key)
+            for i in 0u64..32u64 { dst.public_key[i] = src.public_key[i] }
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Constructs a [[KeyPair]] from a 32-byte X25519 private scalar and derives its public key.
+pub fn KeyPair.from_private_bytes(private_key: [u8; 32]) -> KeyPair {
+    let public_key: [u8; 32] = std.crypto.x25519_public(private_key)
+    KeyPair { private_key, public_key, wiped: false }
+}
+
+/// Constructs a [[KeyPair]] from a 32-byte private key slice, failing [[Error.InvalidKeyLength]]
+/// for any other length. Wipes temporary stack copies before returning.
+pub fn KeyPair.from_private_slice(private_key: [u8]) -> KeyPair fails { Error } {
+    if private_key.len() != DH_LEN { fail .InvalidKeyLength }
+    let sk: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut sk)
+    let _ = std.slice.copy_bytes(mut sk, private_key)
+    KeyPair.from_private_bytes(sk)
+}
+
+/// Returns the derived 32-byte [[PublicKey]] of `kp`. Fails [[Error.WipedState]] if wiped.
+pub fn KeyPair.public_key(kp: KeyPair) -> PublicKey fails { Error } {
+    if kp.wiped { fail .WipedState }
+    PublicKey { bytes: kp.public_key }
+}
+
+/// Computes the X25519 Diffie-Hellman shared secret between `kp` and `peer`, writing into `out`.
+///
+/// Rejects low-order peer points yielding the all-zero shared secret with [[Error.LowOrderPoint]]
+/// (RFC 7748 §6.1, Noise Revision 34 §12.1). Fails [[Error.WipedState]] if `kp` was wiped.
+pub fn KeyPair.dh_into(kp: KeyPair, peer: PublicKey, mut out: [u8]) fails { Error }
+    requires out.len() == DH_LEN {
+    if kp.wiped { fail .WipedState }
+    std.crypto.x25519_shared_into(kp.private_key, peer.bytes, mut out) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .LowOrderPoint
+    }
+}
+
+/// Computes the X25519 Diffie-Hellman shared secret between `kp` and `peer`.
+///
+/// Rejects low-order peer points with [[Error.LowOrderPoint]] and wiped keys with
+/// [[Error.WipedState]].
+pub fn KeyPair.dh(kp: KeyPair, peer: PublicKey) -> [u8; 32] fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    kp.dh_into(peer, mut out)?
+    out
+}
+
+/// Volatile-zeroes `kp`'s private and public key bytes in place and marks it wiped.
+pub fn KeyPair.wipe(mut kp: KeyPair) {
+    std.crypto.Wipe.wipe_in_place(mut kp)
+}
+
+/// Reports whether `kp` has been wiped via [[KeyPair.wipe]].
+@inline
+pub fn KeyPair.is_wiped(kp: KeyPair) -> bool {
+    kp.wiped
+}
+
+/// A 32-byte Noise pre-shared symmetric key (`psk`, Revision 34 §9).
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`.
+pub struct Psk {
+    priv bytes: [u8; 32]
+    priv wiped: bool
+}
+
+impl std.Show for Psk {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for Psk {}
+
+impl std.crypto.Wipe for Psk {
+    fn wipe_in_place(mut x: Self) {
+        std.mem.volatile_zero(mut x.bytes)
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        Psk { bytes: [0u8; 32], wiped: true }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        if !src.wiped {
+            std.crypto.Wipe.wipe_transfer(mut src.bytes, mut dst.bytes)
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Constructs a [[Psk]] from a 32-byte array.
+@inline
+pub fn Psk.from_bytes(bytes: [u8; 32]) -> Psk {
+    Psk { bytes, wiped: false }
+}
+
+/// Constructs a [[Psk]] from a 32-byte slice, failing [[Error.InvalidKeyLength]] otherwise.
+pub fn Psk.from_slice(bytes: [u8]) -> Psk fails { Error } {
+    if bytes.len() != KEY_LEN { fail .InvalidKeyLength }
+    let out: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut out)
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    Psk { bytes: out, wiped: false }
+}
+
+/// Volatile-zeroes `psk` in place and marks it wiped.
+pub fn Psk.wipe(mut psk: Psk) {
+    std.crypto.Wipe.wipe_in_place(mut psk)
+}
+
+/// Reports whether `psk` has been wiped via [[Psk.wipe]].
+@inline
+pub fn Psk.is_wiped(psk: Psk) -> bool {
+    psk.wiped
+}
+
+/// Package-internal helper returning a borrowed 32-byte view of an unwiped [[Psk]].
+priv fn psk_bytes_view(psk: Psk) -> [u8] from { psk } fails { Error } {
+    if psk.wiped { fail .WipedState }
+    psk.bytes
+}
+
+/// Package-internal helper copying a [[KeyPair]] without recomputing its public key.
+priv fn clone_keypair_raw(kp: KeyPair) -> KeyPair {
+    KeyPair {
+        private_key: kp.private_key,
+        public_key: kp.public_key,
+        wiped: kp.wiped,
+    }
+}
+
+/// Package-internal helper copying a [[Psk]] preserving its wiped state.
+priv fn clone_psk_raw(psk: Psk) -> Psk {
+    Psk {
+        bytes: psk.bytes,
+        wiped: psk.wiped,
+    }
+}
+
+/// Package-internal helper wiping every [[Psk]] in `psks`.
+priv fn wipe_psks(mut psks: Vec<Psk>) {
+    for p in mut psks {
+        p.wipe()
+    }
+}
+
+/// Package-internal helper transferring a `Vec<Psk>` by volatile-wiping `dst` and `src`.
+priv fn transfer_psks(mut src: Vec<Psk>, mut dst: Vec<Psk>) {
+    wipe_psks(mut dst)
+    dst.clear()
+    for p in mut src {
+        let blank: Psk = std.crypto.Wipe.wipe_blank()
+        std.crypto.Wipe.wipe_transfer(mut p, mut blank)
+        dst.push(move blank)
+    }
+    src.clear()
+}
+
+/// Encodes Noise's 96-bit AEAD nonce: 4 zero bytes + 8-byte LE (`ChaChaPoly`) or BE (`AESGCM`).
+priv fn encode_noise_nonce(cipher: CipherChoice, n: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    match cipher {
+        .ChaChaPoly => {
+            for i in 0u64..8u64 {
+                nonce[4u64 + i] = ((n >> (i * 8u64)) & 0xffu64).to_u8()
+            }
+        }
+        .AesGcm => {
+            for i in 0u64..8u64 {
+                nonce[4u64 + i] = ((n >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+            }
+        }
+    }
+    nonce
+}
+
+/// Package-internal Noise AEAD encryption appending ciphertext + 16-byte tag to `out`.
+priv fn aead_encrypt_into(
+    cipher: CipherChoice,
+    key: [u8; 32],
+    nonce_u64: u64,
+    ad: [u8],
+    plaintext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let nonce: [u8; 12] = encode_noise_nonce(cipher, nonce_u64)
+    match cipher {
+        .ChaChaPoly => {
+            std.crypto.chacha20_poly1305_seal(key, nonce, ad, plaintext, mut out) catch {
+                std.crypto.AeadSealError.InputTooLong => fail .MessageTooLong
+            }
+        }
+        .AesGcm => {
+            std.crypto.aes_gcm_seal(key, nonce, ad, plaintext, mut out) catch {
+                std.crypto.AeadError.InputTooLong => fail .MessageTooLong
+                _ => fail .InvalidKeyLength
+            }
+        }
+    }
+}
+
+/// Package-internal Noise AEAD decryption verifying the 16-byte tag and appending plaintext to `out`.
+priv fn aead_decrypt_into(
+    cipher: CipherChoice,
+    key: [u8; 32],
+    nonce_u64: u64,
+    ad: [u8],
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if ciphertext.len() < TAG_LEN { fail .DecryptionFailed }
+    let nonce: [u8; 12] = encode_noise_nonce(cipher, nonce_u64)
+    match cipher {
+        .ChaChaPoly => {
+            std.crypto.chacha20_poly1305_open(key, nonce, ad, ciphertext, mut out) catch {
+                std.crypto.AeadOpenError.BadTag => fail .DecryptionFailed
+                std.crypto.AeadOpenError.InputTooLong => fail .MessageTooLong
+            }
+        }
+        .AesGcm => {
+            std.crypto.aes_gcm_open(key, nonce, ad, ciphertext, mut out) catch {
+                std.crypto.AeadError.BadTag => fail .DecryptionFailed
+                std.crypto.AeadError.InputTooLong => fail .MessageTooLong
+                _ => fail .InvalidKeyLength
+            }
+        }
+    }
+}
+
+/// Package-internal Noise `REKEY(k)`: first 32 bytes of `ENCRYPT(k, 2^64 - 1, "", [0; 32])`.
+priv fn aead_rekey_key(cipher: CipherChoice, key: [u8; 32]) -> [u8; 32] fails { Error } {
+    let zeros: [u8; 32] = [0u8; 32]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    defer buf.zeroize()
+    aead_encrypt_into(cipher, key, MAX_NONCE, b"", zeros, mut buf)?
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, buf.view_of()[0..32])
+    out
+}
+
+/// Computes `HASH(data)` into `out[0..choice.hash_len()]` with zero heap allocations.
+priv fn hash_into(choice: HashChoice, data: [u8], mut out: [u8])
+    requires out.len() >= choice.hash_len() {
+    match choice {
+        .Sha256 => std.crypto.sha256_into(data, mut out[0..32])
+        .Sha512 => std.crypto.sha512_into(data, mut out[0..64])
+        .Blake2s => {
+            let d: [u8; 32] = std.crypto.blake2s_256(data)
+            let _ = std.slice.copy_bytes(mut out[0..32], d)
+            std.mem.volatile_zero(mut d)
+        }
+        .Blake2b => {
+            let d: [u8; 64] = std.crypto.blake2b_512(data)
+            let _ = std.slice.copy_bytes(mut out[0..64], d)
+            std.mem.volatile_zero(mut d)
+        }
+    }
+}
+
+/// Computes `HASH(a || b)` into `out[0..choice.hash_len()]` using streaming hashers (zero heap).
+priv fn hash_pair_into(choice: HashChoice, a: [u8], b: [u8], mut out: [u8])
+    requires out.len() >= choice.hash_len() {
+    match choice {
+        .Sha256 => {
+            let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+            h.update(a)
+            h.update(b)
+            h.finish_into_wipe(mut out[0..32])
+        }
+        .Sha512 => {
+            let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+            h.update(a)
+            h.update(b)
+            h.finish_into_wipe(mut out[0..64])
+        }
+        .Blake2s => {
+            let h: std.crypto.Blake2s = std.crypto.Blake2s.new()
+            h.update(a)
+            h.update(b)
+            h.finish_into_wipe(mut out[0..32])
+        }
+        .Blake2b => {
+            let h: std.crypto.Blake2b = std.crypto.Blake2b.new()
+            h.update(a)
+            h.update(b)
+            h.finish_into_wipe(mut out[0..64])
+        }
+    }
+}
+
+/// RFC 2104 HMAC over unkeyed BLAKE2s-256 (`BLOCKLEN = 64`, `HASHLEN = 32`, Noise §4.3, §12.7).
+priv fn hmac_blake2s_into(key: [u8], data: [u8], mut out: [u8]) requires out.len() >= 32u64 {
+    let k_block: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut k_block)
+    if key.len() > 64u64 {
+        let kh: [u8; 32] = std.crypto.blake2s_256(key)
+        let _ = std.slice.copy_bytes(mut k_block[0..32], kh)
+        std.mem.volatile_zero(mut kh)
+    } else if !key.is_empty() {
+        let _ = std.slice.copy_bytes(mut k_block[0..key.len()], key)
+    }
+
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut ipad)
+    defer std.mem.volatile_zero(mut opad)
+    for i in 0u64..64u64 {
+        ipad[i] = k_block[i] ^ 0x36u8
+        opad[i] = k_block[i] ^ 0x5cu8
+    }
+
+    let inner: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut inner)
+    let ih: std.crypto.Blake2s = std.crypto.Blake2s.new()
+    ih.update(ipad)
+    ih.update(data)
+    ih.finish_into_wipe(mut inner)
+
+    let oh: std.crypto.Blake2s = std.crypto.Blake2s.new()
+    oh.update(opad)
+    oh.update(inner)
+    oh.finish_into_wipe(mut out[0..32])
+}
+
+/// RFC 2104 HMAC over unkeyed BLAKE2b-512 (`BLOCKLEN = 128`, `HASHLEN = 64`, Noise §4.3, §12.8).
+priv fn hmac_blake2b_into(key: [u8], data: [u8], mut out: [u8]) requires out.len() >= 64u64 {
+    let k_block: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero(mut k_block)
+    if key.len() > 128u64 {
+        let kh: [u8; 64] = std.crypto.blake2b_512(key)
+        let _ = std.slice.copy_bytes(mut k_block[0..64], kh)
+        std.mem.volatile_zero(mut kh)
+    } else if !key.is_empty() {
+        let _ = std.slice.copy_bytes(mut k_block[0..key.len()], key)
+    }
+
+    let ipad: [u8; 128] = [0u8; 128]
+    let opad: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero(mut ipad)
+    defer std.mem.volatile_zero(mut opad)
+    for i in 0u64..128u64 {
+        ipad[i] = k_block[i] ^ 0x36u8
+        opad[i] = k_block[i] ^ 0x5cu8
+    }
+
+    let inner: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut inner)
+    let ih: std.crypto.Blake2b = std.crypto.Blake2b.new()
+    ih.update(ipad)
+    ih.update(data)
+    ih.finish_into_wipe(mut inner)
+
+    let oh: std.crypto.Blake2b = std.crypto.Blake2b.new()
+    oh.update(opad)
+    oh.update(inner)
+    oh.finish_into_wipe(mut out[0..64])
+}
+
+/// Computes `HMAC-HASH(key, data)` into `out[0..choice.hash_len()]` (zero heap allocations).
+priv fn hmac_into(choice: HashChoice, key: [u8], data: [u8], mut out: [u8])
+    requires out.len() >= choice.hash_len() {
+    match choice {
+        .Sha256 => std.crypto.hmac_sha256_into(key, data, mut out[0..32])
+        .Sha512 => std.crypto.hmac_sha512_into(key, data, mut out[0..64])
+        .Blake2s => hmac_blake2s_into(key, data, mut out[0..32])
+        .Blake2b => hmac_blake2b_into(key, data, mut out[0..64])
+    }
+}
+
+/// Noise Revision 34 §4.3 `HKDF(chaining_key, input_key_material, 2)` into fixed buffers.
+priv fn hkdf2_into(
+    choice: HashChoice,
+    chaining_key: [u8],
+    ikm: [u8],
+    mut out1: [u8],
+    mut out2: [u8],
+) requires out1.len() >= choice.hash_len() && out2.len() >= choice.hash_len() {
+    let hlen: u64 = choice.hash_len()
+    let temp_key: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut temp_key)
+    hmac_into(choice, chaining_key, ikm, mut temp_key)
+
+    let c1: [u8; 1] = [0x01u8]
+    hmac_into(choice, temp_key[0..hlen], c1, mut out1)
+
+    let msg2: [u8; 65] = [0u8; 65]
+    defer std.mem.volatile_zero(mut msg2)
+    let _ = std.slice.copy_bytes(mut msg2[0..hlen], out1[0..hlen])
+    msg2[hlen] = 0x02u8
+    hmac_into(choice, temp_key[0..hlen], msg2[0..(hlen + 1u64)], mut out2)
+}
+
+/// Noise Revision 34 §4.3 `HKDF(chaining_key, input_key_material, 3)` into fixed buffers.
+priv fn hkdf3_into(
+    choice: HashChoice,
+    chaining_key: [u8],
+    ikm: [u8],
+    mut out1: [u8],
+    mut out2: [u8],
+    mut out3: [u8],
+) requires out1.len() >= choice.hash_len() && out2.len() >= choice.hash_len() && out3.len() >= choice.hash_len() {
+    let hlen: u64 = choice.hash_len()
+    let temp_key: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut temp_key)
+    hmac_into(choice, chaining_key, ikm, mut temp_key)
+
+    let c1: [u8; 1] = [0x01u8]
+    hmac_into(choice, temp_key[0..hlen], c1, mut out1)
+
+    let msg: [u8; 65] = [0u8; 65]
+    defer std.mem.volatile_zero(mut msg)
+    let _ = std.slice.copy_bytes(mut msg[0..hlen], out1[0..hlen])
+    msg[hlen] = 0x02u8
+    hmac_into(choice, temp_key[0..hlen], msg[0..(hlen + 1u64)], mut out2)
+
+    let _ = std.slice.copy_bytes(mut msg[0..hlen], out2[0..hlen])
+    msg[hlen] = 0x03u8
+    hmac_into(choice, temp_key[0..hlen], msg[0..(hlen + 1u64)], mut out3)
+}
+
+/// Computes `HASH(data)` for `choice`, returning a `HASHLEN`-byte (`32` or `64`) `Vec<u8>`.
+pub fn hash(choice: HashChoice, data: [u8]) -> Vec<u8> {
+    let hlen: u64 = choice.hash_len()
+    let out: Vec<u8> = Vec.filled(hlen, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, hlen)
+    hash_into(choice, data, mut dst)
+    out
+}
+
+/// Computes RFC 2104 `HMAC-HASH(key, data)` for `choice`, returning a `HASHLEN`-byte `Vec<u8>`.
+pub fn hmac_hash(choice: HashChoice, key: [u8], data: [u8]) -> Vec<u8> {
+    let hlen: u64 = choice.hash_len()
+    let out: Vec<u8> = Vec.filled(hlen, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, hlen)
+    hmac_into(choice, key, data, mut dst)
+    out
+}
+
+/// Computes Noise Revision 34 §4.3 `HKDF(chaining_key, input_key_material, 2)`.
+///
+/// Fails [[Error.InvalidKeyLength]] if `chaining_key.len() != choice.hash_len()`.
+pub fn hkdf2(choice: HashChoice, chaining_key: [u8], input_key_material: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let hlen: u64 = choice.hash_len()
+    if chaining_key.len() != hlen { fail .InvalidKeyLength }
+    let o1: Vec<u8> = Vec.filled(hlen, 0u8)
+    let o2: Vec<u8> = Vec.filled(hlen, 0u8)
+    let d1: [u8] = Vec.slice_mut<u8>(mut o1, 0u64, hlen)
+    let d2: [u8] = Vec.slice_mut<u8>(mut o2, 0u64, hlen)
+    hkdf2_into(choice, chaining_key, input_key_material, mut d1, mut d2)
+    (o1, o2)
+}
+
+/// Computes Noise Revision 34 §4.3 `HKDF(chaining_key, input_key_material, 3)`.
+///
+/// Fails [[Error.InvalidKeyLength]] if `chaining_key.len() != choice.hash_len()`.
+pub fn hkdf3(choice: HashChoice, chaining_key: [u8], input_key_material: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { Error } {
+    let hlen: u64 = choice.hash_len()
+    if chaining_key.len() != hlen { fail .InvalidKeyLength }
+    let o1: Vec<u8> = Vec.filled(hlen, 0u8)
+    let o2: Vec<u8> = Vec.filled(hlen, 0u8)
+    let o3: Vec<u8> = Vec.filled(hlen, 0u8)
+    let d1: [u8] = Vec.slice_mut<u8>(mut o1, 0u64, hlen)
+    let d2: [u8] = Vec.slice_mut<u8>(mut o2, 0u64, hlen)
+    let d3: [u8] = Vec.slice_mut<u8>(mut o3, 0u64, hlen)
+    hkdf3_into(choice, chaining_key, input_key_material, mut d1, mut d2, mut d3)
+    (o1, o2, o3)
+}

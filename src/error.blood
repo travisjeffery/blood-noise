@@ -1,0 +1,92 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Protocol constants and error definitions for the Noise Protocol Framework (Revision 34).
+namespace noise;
+
+/// Diffie-Hellman public key, private key, and shared secret length in bytes for `25519` (`DHLEN`).
+pub const DH_LEN: u64 = 32
+
+/// Symmetric cipher key and pre-shared key (`psk`) length in bytes.
+pub const KEY_LEN: u64 = 32
+
+/// AEAD authentication tag length in bytes (ChaCha20-Poly1305 and AES-256-GCM).
+pub const TAG_LEN: u64 = 16
+
+/// Maximum Noise handshake or transport message length in bytes (Revision 34 §3).
+pub const MAX_MESSAGE_LEN: u64 = 65535
+
+/// Maximum ASCII Noise protocol name length in bytes (Revision 34 §8).
+pub const MAX_PROTOCOL_NAME_LEN: u64 = 255
+
+/// Reserved maximum 64-bit nonce value (`2^64 - 1`), used exclusively by `REKEY(k)` (Revision 34 §4.2, §5.1).
+pub const MAX_NONCE: u64 = std.u64.MAX
+
+/// Maximum hash digest length in bytes across supported hash functions (`SHA512`, `BLAKE2b`).
+pub const MAX_HASH_LEN: u64 = 64
+
+/// Recoverable failure returned by Noise protocol parsing, key handling, cipher/symmetric state
+/// operations, handshakes, fallback transitions, and transport messaging.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Protocol name did not match `Noise_<pattern>_<dh>_<cipher>_<hash>` or exceeded 255 bytes.
+    InvalidProtocolName,
+    /// Handshake base pattern name is not one of the 15 supported Revision 34 fundamental patterns.
+    UnsupportedPattern,
+    /// One or more handshake pattern modifiers are unrecognized.
+    UnsupportedModifier,
+    /// Pattern modifier sequence is duplicated, unsorted, inapplicable to the base pattern,
+    /// or violates Noise Revision 34 §9.3 PSK validity rules.
+    InvalidPatternModifiers,
+    /// DH algorithm name is not `25519`.
+    UnsupportedDh,
+    /// Cipher algorithm name is not `ChaChaPoly` or `AESGCM`.
+    UnsupportedCipher,
+    /// Hash algorithm name is not `SHA256`, `SHA512`, `BLAKE2s`, or `BLAKE2b`.
+    UnsupportedHash,
+    /// Key, PSK, or chaining key slice had an invalid byte length.
+    InvalidKeyLength,
+    /// Attempted to operate on a wiped key, PSK, cipher state, symmetric state, handshake state,
+    /// or transport state.
+    WipedState,
+    /// X25519 key agreement produced the all-zero shared secret from a low-order point (RFC 7748 §6.1).
+    LowOrderPoint,
+    /// Operation requires an initialized encryption key on the `CipherState` (such as `rekey`).
+    EmptyKey,
+    /// `CipherState` nonce reached `2^64 - 1` (`MAX_NONCE`) and cannot encrypt or decrypt further.
+    NonceExhausted,
+    /// Resulting or incoming Noise message exceeds `MAX_MESSAGE_LEN` (65535 bytes).
+    MessageTooLong,
+    /// Incoming Noise message is shorter than required by the current handshake or transport state.
+    MessageTooShort,
+    /// AEAD authentication tag verification failed.
+    DecryptionFailed,
+    /// Required local static key pair (`s`) was not supplied for this pattern and role.
+    MissingLocalStatic,
+    /// Required local ephemeral key pair (`e`) was not supplied before processing an `"e"` token.
+    MissingLocalEphemeral,
+    /// Required remote static public key (`rs`) was not supplied for a pre-message.
+    MissingRemoteStatic,
+    /// Required remote ephemeral public key (`re`) was not supplied for a fallback pre-message.
+    MissingRemoteEphemeral,
+    /// A remote static or ephemeral key was pre-populated when the pattern receives it on the wire.
+    UnexpectedRemoteKey,
+    /// Local ephemeral key was already sent and cannot be overwritten.
+    EphemeralAlreadySent,
+    /// Required 32-byte pre-shared key (`psk`) was not supplied before processing a `"psk"` token.
+    MissingPsk,
+    /// More pre-shared keys were supplied than `"psk"` tokens in the handshake pattern.
+    InvalidPskCount,
+    /// Called `write_message` when expecting to read, or `read_message` when expecting to write.
+    WrongTurn,
+    /// Handshake has already completed; call `into_transport` to exchange transport messages.
+    HandshakeAlreadyFinished,
+    /// Handshake is not yet complete; cannot transition into `TransportState`.
+    HandshakeNotFinished,
+    /// A prior cryptographic error permanently terminated this `HandshakeState`.
+    HandshakeFailed,
+    /// Fallback transition is invalid for the current handshake state or target protocol parameters.
+    InvalidFallback,
+    /// Attempted a reverse-direction operation on a one-way `TransportState` (`N`, `K`, `X`).
+    OneWayTransport,
+}

@@ -1,0 +1,230 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Noise Protocol Framework (Revision 34 §5.1) `CipherState`.
+namespace noise;
+
+/// Noise `CipherState` holding a cipher choice, optional 32-byte key `k`, and 64-bit nonce `n`.
+///
+/// Intentionally non-`Copy` and redacted in `std.Show` (`"<REDACTED>"`). Implements
+/// `std.crypto.Wipe` and `std.crypto.SecretStruct`.
+pub struct CipherState {
+    priv cipher: CipherChoice
+    priv key: [u8; 32]
+    priv has_key: bool
+    priv nonce: u64
+    priv wiped: bool
+}
+
+impl std.Show for CipherState {
+    fn show(_x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl std.crypto.SecretStruct for CipherState {}
+
+impl std.crypto.Wipe for CipherState {
+    fn wipe_in_place(mut x: Self) {
+        std.mem.volatile_zero(mut x.key)
+        x.has_key = false
+        x.nonce = 0u64
+        x.wiped = true
+    }
+
+    fn wipe_blank() -> Self {
+        CipherState {
+            cipher: .ChaChaPoly,
+            key: [0u8; 32],
+            has_key: false,
+            nonce: 0u64,
+            wiped: true,
+        }
+    }
+
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        dst.cipher = src.cipher
+        if !src.wiped {
+            if src.has_key {
+                std.crypto.Wipe.wipe_transfer(mut src.key, mut dst.key)
+            }
+            dst.has_key = src.has_key
+            dst.nonce = src.nonce
+            dst.wiped = false
+        }
+        std.crypto.Wipe.wipe_in_place(mut src)
+    }
+}
+
+/// Creates a new unkeyed [[CipherState]] for `cipher` (`HasKey() == false`, `n = 0`).
+@inline
+pub fn CipherState.new(cipher: CipherChoice) -> CipherState {
+    CipherState {
+        cipher,
+        key: [0u8; 32],
+        has_key: false,
+        nonce: 0u64,
+        wiped: false,
+    }
+}
+
+/// Creates a new [[CipherState]] initialized with 32-byte `key` (`HasKey() == true`, `n = 0`).
+@inline
+pub fn CipherState.with_key(cipher: CipherChoice, key: [u8; 32]) -> CipherState {
+    CipherState {
+        cipher,
+        key,
+        has_key: true,
+        nonce: 0u64,
+        wiped: false,
+    }
+}
+
+/// Returns the AEAD cipher function configured on `c`.
+@inline
+pub fn CipherState.cipher(c: CipherState) -> CipherChoice { c.cipher }
+
+/// Noise `InitializeKey(key)`: wipes any prior key, sets `k = key`, and resets `n = 0`.
+pub fn CipherState.initialize_key(mut c: CipherState, key: [u8; 32]) {
+    std.mem.volatile_zero(mut c.key)
+    let _ = std.slice.copy_bytes(mut c.key, key)
+    c.has_key = true
+    c.nonce = 0u64
+    c.wiped = false
+}
+
+/// Noise `InitializeKey(empty)`: wipes any prior key, marks `k` empty, and resets `n = 0`.
+pub fn CipherState.clear_key(mut c: CipherState) {
+    std.mem.volatile_zero(mut c.key)
+    c.has_key = false
+    c.nonce = 0u64
+    c.wiped = false
+}
+
+/// Noise `HasKey()`: returns `true` when `c` holds an active encryption key and has not been wiped.
+@inline
+pub fn CipherState.has_key(c: CipherState) -> bool {
+    !c.wiped && c.has_key
+}
+
+/// Returns the current 64-bit nonce `n` of `c`.
+@inline
+pub fn CipherState.nonce(c: CipherState) -> u64 {
+    c.nonce
+}
+
+/// Noise `SetNonce(nonce)`: sets `n = nonce` (used for out-of-order transport messages, §11.4).
+///
+/// Setting `nonce == MAX_NONCE` (`2^64 - 1`) is permitted here; any subsequent encryption or
+/// decryption call will fail with [[Error.NonceExhausted]].
+@inline
+pub fn CipherState.set_nonce(mut c: CipherState, nonce: u64) {
+    c.nonce = nonce
+}
+
+/// Volatile-zeroes `c`'s key in place and marks `c` wiped so further crypto operations fail closed.
+pub fn CipherState.wipe(mut c: CipherState) {
+    std.crypto.Wipe.wipe_in_place(mut c)
+}
+
+/// Reports whether `c` has been wiped via [[CipherState.wipe]].
+@inline
+pub fn CipherState.is_wiped(c: CipherState) -> bool {
+    c.wiped
+}
+
+/// Noise `EncryptWithAd(ad, plaintext)` appending output into `out`.
+///
+/// When `has_key()` is `true`, verifies `nonce < MAX_NONCE`, enforces the Noise 65535-byte max
+/// message length (`plaintext.len() + 16 <= 65535`), encrypts `plaintext` with `ad`, and
+/// post-increments `n`. When `has_key()` is `false`, appends `plaintext` unchanged (still
+/// enforcing `plaintext.len() <= 65535`).
+pub fn CipherState.encrypt_with_ad_into(
+    mut c: CipherState,
+    ad: [u8],
+    plaintext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if c.wiped { fail .WipedState }
+    if !c.has_key {
+        if plaintext.len() > MAX_MESSAGE_LEN { fail .MessageTooLong }
+        out.push_bytes(plaintext)
+        return
+    }
+    if c.nonce == MAX_NONCE { fail .NonceExhausted }
+    if plaintext.len() > MAX_MESSAGE_LEN - TAG_LEN { fail .MessageTooLong }
+    aead_encrypt_into(c.cipher, c.key, c.nonce, ad, plaintext, mut out)?
+    c.nonce += 1u64
+}
+
+/// Noise `EncryptWithAd(ad, plaintext)` returning a newly allocated `Vec<u8>`.
+pub fn CipherState.encrypt_with_ad(
+    mut c: CipherState,
+    ad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> fails { Error } {
+    let extra: u64 = if c.has_key { TAG_LEN } else { 0u64 }
+    let cap: u64 = if plaintext.len() <= MAX_MESSAGE_LEN - extra {
+        plaintext.len() + extra
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    c.encrypt_with_ad_into(ad, plaintext, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Noise `DecryptWithAd(ad, ciphertext)` appending plaintext into `out`.
+///
+/// Enforces `ciphertext.len() <= 65535`. When `has_key()` is `true`, verifies `nonce < MAX_NONCE`,
+/// authenticates and decrypts `ciphertext`, and increments `n` ONLY on success (leaving `n`
+/// unchanged on [[Error.DecryptionFailed]] per Revision 34 §5.1).
+pub fn CipherState.decrypt_with_ad_into(
+    mut c: CipherState,
+    ad: [u8],
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if c.wiped { fail .WipedState }
+    if ciphertext.len() > MAX_MESSAGE_LEN { fail .MessageTooLong }
+    if !c.has_key {
+        out.push_bytes(ciphertext)
+        return
+    }
+    if c.nonce == MAX_NONCE { fail .NonceExhausted }
+    if ciphertext.len() < TAG_LEN { fail .DecryptionFailed }
+    aead_decrypt_into(c.cipher, c.key, c.nonce, ad, ciphertext, mut out)?
+    c.nonce += 1u64
+}
+
+/// Noise `DecryptWithAd(ad, ciphertext)` returning a newly allocated `Vec<u8>`.
+pub fn CipherState.decrypt_with_ad(
+    mut c: CipherState,
+    ad: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap: u64 = if c.has_key && ciphertext.len() >= TAG_LEN {
+        ciphertext.len() - TAG_LEN
+    } else if !c.has_key && ciphertext.len() <= MAX_MESSAGE_LEN {
+        ciphertext.len()
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    c.decrypt_with_ad_into(ad, ciphertext, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Noise `Rekey()` (Revision 34 §4.2, §5.1, §11.3): replaces `k` with the first 32 bytes of
+/// `ENCRYPT(k, 2^64 - 1, "", [0; 32])`, leaving `n` unchanged.
+///
+/// Fails [[Error.WipedState]] if wiped or [[Error.EmptyKey]] if no key is initialized.
+pub fn CipherState.rekey(mut c: CipherState) fails { Error } {
+    if c.wiped { fail .WipedState }
+    if !c.has_key { fail .EmptyKey }
+    let next_key: [u8; 32] = aead_rekey_key(c.cipher, c.key)?
+    defer std.mem.volatile_zero(mut next_key)
+    std.mem.volatile_zero(mut c.key)
+    let _ = std.slice.copy_bytes(mut c.key, next_key)
+}

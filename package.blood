@@ -1,0 +1,12 @@
+/// `noise`: pure-Blood, zero-unsafe, capability-free (`caps: []`) implementation of the
+/// Noise Protocol Framework (Revision 34).
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+Package {
+    name: "noise"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,12 @@
+namespace noise_examples;
+
+test "examples: all noise demos succeed end to end" {
+    let r1: str = run_xx_demo()?
+    let r2: str = run_ikpsk2_demo()?
+    let r3: str = run_noise_pipes_demo()?
+    let r4: str = run_one_way_n_demo()?
+    assert r1.starts_with("XX ok:")
+    assert r2.starts_with("IKpsk2 ok:")
+    assert r3.starts_with("Noise Pipes ok:")
+    assert r4.starts_with("One-way N ok:")
+}
